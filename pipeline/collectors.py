@@ -13,51 +13,54 @@ from netutil import ccxt_proxies, make_async_client
 from storage import get_config_value
 
 
-# RSS 源配置
+# RSS 源配置（已验证可访问的中文源）
+# Google News 需使用 ceid=CN:zh-Hans（简体）或 ceid=TW:zh-Hant（繁体），两者均返回中文标题
+_GN_CN = "hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
+_GN_TW = "hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
+
 RSS_FEEDS = {
     # 频道1：美联储与宏观调控
     "fed_macro": [
         {
-            "url": "https://www.federalreserve.gov/feeds/press_monetary.xml",
-            "tag": "[FED]"
+            # 华尔街见闻：宏观财经中文头条（已验证可访问）
+            "url": "https://wallstreetcn.com/rss",
+            "tag": "[宏观]"
         },
         {
-            "url": "https://www.cnbc.com/id/10000664/device/rss/rss.html",
-            "tag": "[MACRO]"
+            # Google 新闻简体中文：美联储/CPI/利率
+            "url": f"https://news.google.com/rss/search?q={quote('美联储 OR FOMC OR 鲍威尔 OR CPI OR 加息 OR 降息')}&{_GN_CN}",
+            "tag": "[美联储]"
         },
         {
-            "url": f"https://news.google.com/rss/search?q={quote('Federal Reserve OR FOMC OR Powell OR CPI OR interest rate')}&hl=en-US&gl=US&ceid=US:en",
-            "tag": "[FED]"
+            # Google 新闻简体中文：宏观经济
+            "url": f"https://news.google.com/rss/search?q={quote('美国经济 OR 通胀 OR 非农就业 OR 美联储政策')}&{_GN_CN}",
+            "tag": "[宏观]"
         }
     ],
     # 频道2：华尔街与机构动态
     "wall_street": [
         {
-            "url": "https://finance.yahoo.com/news/rss/",
+            # Google 新闻简体中文：比特币ETF/机构资金
+            "url": f"https://news.google.com/rss/search?q={quote('比特币ETF OR 贝莱德 OR 富达 OR 机构买入 OR 华尔街加密')}&{_GN_CN}",
             "tag": "[ETF]"
         },
         {
-            "url": f"https://news.google.com/rss/search?q={quote('Bitcoin ETF OR BlackRock OR Fidelity OR Wall Street crypto')}&hl=en-US&gl=US&ceid=US:en",
-            "tag": "[ETF]"
+            # Google 新闻繁体中文（台湾）：加密机构动态，补充简体覆盖不到的内容
+            "url": f"https://news.google.com/rss/search?q={quote('比特幣 ETF OR 機構 OR 華爾街 加密貨幣')}&{_GN_TW}",
+            "tag": "[机构]"
         }
     ],
     # 频道3：加密巨头与监管动向
     "crypto_giants": [
         {
-            "url": "https://www.coindesk.com/arc/outboundfeeds/rss/",
-            "tag": "[GIANT]"
+            # Google 新闻简体中文：加密监管/巨头
+            "url": f"https://news.google.com/rss/search?q={quote('MicroStrategy OR Tether OR 币安 OR 加密监管 OR SEC比特币')}&{_GN_CN}",
+            "tag": "[监管]"
         },
         {
-            "url": "https://cointelegraph.com/rss",
-            "tag": "[GIANT]"
-        },
-        {
-            "url": "https://decrypt.co/feed",
-            "tag": "[GIANT]"
-        },
-        {
-            "url": f"https://news.google.com/rss/search?q={quote('MicroStrategy OR Tether OR Coinbase OR Binance OR SEC crypto')}&hl=en-US&gl=US&ceid=US:en",
-            "tag": "[SEC]"
+            # Google 新闻繁体中文：加密巨头动向
+            "url": f"https://news.google.com/rss/search?q={quote('比特幣 OR 以太坊 OR 加密貨幣 監管 OR MicroStrategy')}&{_GN_TW}",
+            "tag": "[快讯]"
         }
     ]
 }
