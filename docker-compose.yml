@@ -1,0 +1,21 @@
+services:
+  crypto-signal:
+    build: .
+    image: crypto-signal-backend:latest
+    container_name: crypto-signal-backend
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - TZ=UTC
+      # 海外 VPS 直连时留空即可；需要代理时在此处填写
+      # - http_proxy=http://host.docker.internal:2080
+      # - https_proxy=http://host.docker.internal:2080
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

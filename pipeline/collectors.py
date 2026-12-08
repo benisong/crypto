@@ -1,0 +1,305 @@
+"""
+盘面 + 四维全景金融情报采集
+"""
+import asyncio
+from datetime import datetime, timedelta
+from typing import Dict, List, Any
+from urllib.parse import quote
+
+import ccxt
+import feedparser
+
+from netutil import ccxt_proxies, make_async_client
+from storage import get_config_value
+
+
+# RSS 源配置
+RSS_FEEDS = {
+    # 频道1：美联储与宏观调控
+    "fed_macro": [
+        {
+            "url": "https://www.federalreserve.gov/feeds/press_monetary.xml",
+            "tag": "[FED]"
+        },
+        {
+            "url": "https://www.cnbc.com/id/10000664/device/rss/rss.html",
+            "tag": "[MACRO]"
+        },
+        {
+            "url": f"https://news.google.com/rss/search?q={quote('Federal Reserve OR FOMC OR Powell OR CPI OR interest rate')}&hl=en-US&gl=US&ceid=US:en",
+            "tag": "[FED]"
+        }
+    ],
+    # 频道2：华尔街与机构动态
+    "wall_street": [
+        {
+            "url": "https://finance.yahoo.com/news/rss/",
+            "tag": "[ETF]"
+        },
+        {
+            "url": f"https://news.google.com/rss/search?q={quote('Bitcoin ETF OR BlackRock OR Fidelity OR Wall Street crypto')}&hl=en-US&gl=US&ceid=US:en",
+            "tag": "[ETF]"
+        }
+    ],
+    # 频道3：加密巨头与监管动向
+    "crypto_giants": [
+        {
+            "url": "https://www.coindesk.com/arc/outboundfeeds/rss/",
+            "tag": "[GIANT]"
+        },
+        {
+            "url": "https://cointelegraph.com/rss",
+            "tag": "[GIANT]"
+        },
+        {
+            "url": "https://decrypt.co/feed",
+            "tag": "[GIANT]"
+        },
+        {
+            "url": f"https://news.google.com/rss/search?q={quote('MicroStrategy OR Tether OR Coinbase OR Binance OR SEC crypto')}&hl=en-US&gl=US&ceid=US:en",
+            "tag": "[SEC]"
+        }
+    ]
+}
+
+
+def _exchange_candidates() -> List[str]:
+    """主力取 Binance 永续，备用源仅在配置中显式开启时使用"""
+    candidates = ["binance"]
+    for name in get_config_value("market_fallback_exchanges", []) or []:
+        if name and name not in candidates:
+            candidates.append(name)
+    return candidates
+
+
+def _resolve_symbol(exchange, symbol: str) -> str:
+    """
+    把 "BTC/USDT" 解析为该交易所实际可用的合约 symbol。
+    Binance 永续直接用 "BTC/USDT"；OKX 等需要 "BTC/USDT:USDT"。
+    """
+    markets = exchange.markets or {}
+    if symbol in markets:
+        return symbol
+
+    swap = f"{symbol}:USDT"
+    if swap in markets:
+        return swap
+
+    # 兜底：按 base/quote 找任意 swap 市场
+    base, _, quote = symbol.partition("/")
+    for market in markets.values():
+        if (market.get("base") == base and market.get("quote") == quote
+                and (market.get("swap") or market.get("contract"))):
+            return market["symbol"]
+
+    return symbol
+
+
+def _collect_sync(exchange, symbol: str) -> Dict[str, Any]:
+    """单个交易所的同步采集逻辑"""
+    exchange.load_markets()
+    resolved = _resolve_symbol(exchange, symbol)
+
+    # 仅取已收盘的蜡烛：丢弃最后一根未完结 K 线，杜绝未来函数
+    ohlcv_4h = exchange.fetch_ohlcv(resolved, "4h", limit=121)[:-1]
+    ohlcv_1h = exchange.fetch_ohlcv(resolved, "1h", limit=121)[:-1]
+
+    if len(ohlcv_4h) < 60 or len(ohlcv_1h) < 60:
+        raise ValueError(f"{resolved} K 线数量不足（4H={len(ohlcv_4h)}, 1H={len(ohlcv_1h)}）")
+
+    # 资金费率
+    funding_rate = 0.0
+    try:
+        funding_info = exchange.fetch_funding_rate(resolved)
+        funding_rate = funding_info.get("fundingRate", 0.0) or 0.0
+    except Exception:
+        pass
+
+    # 24h 行情
+    ticker = exchange.fetch_ticker(resolved)
+
+    # 持仓量
+    open_interest = 0.0
+    try:
+        oi_data = exchange.fetch_open_interest(resolved)
+        open_interest = oi_data.get("openInterest", 0.0) or 0.0
+    except Exception:
+        pass
+
+    return {
+        "symbol": symbol,
+        "success": True,
+        "exchange": exchange.id,
+        "exchange_symbol": resolved,
+        "ohlcv_4h": ohlcv_4h,
+        "ohlcv_1h": ohlcv_1h,
+        "funding_rate": funding_rate,
+        "open_interest": open_interest,
+        "volume_24h": ticker.get("quoteVolume", 0.0) or 0.0,
+        "last_price": ticker.get("last", 0.0) or 0.0,
+    }
+
+
+async def collect_market_data(symbol: str) -> Dict[str, Any]:
+    """
+    采集单个币种的盘面数据（单币种异常隔离）
+    - 4H K线（120根）、1H K线（120根）
+    - 实时资金费率、合约持仓量、24h 成交额
+    """
+    errors = []
+
+    for name in _exchange_candidates():
+        exchange_config = {
+            "enableRateLimit": True,
+            "options": {"defaultType": "future"},
+        }
+        proxies = ccxt_proxies()
+        if proxies:
+            exchange_config["proxies"] = proxies
+
+        try:
+            exchange = getattr(ccxt, name)(exchange_config)
+            return await asyncio.to_thread(_collect_sync, exchange, symbol)
+        except Exception as e:
+            errors.append(f"{name}: {str(e).splitlines()[0][:160]}")
+
+    return {
+        "symbol": symbol,
+        "success": False,
+        "error": " | ".join(errors),
+    }
+
+
+async def fetch_rss_feed(url: str, tag: str, timeout: int = 10) -> List[Dict[str, str]]:
+    """获取单个 RSS 源"""
+    try:
+        async with make_async_client(timeout=timeout) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+
+            feed = feedparser.parse(response.text)
+
+            # 过滤最近 4 小时的快讯
+            cutoff_time = datetime.utcnow() - timedelta(hours=4)
+            items = []
+
+            for entry in feed.entries[:20]:  # 只取最新 20 条
+                published = None
+                if hasattr(entry, "published_parsed") and entry.published_parsed:
+                    published = datetime(*entry.published_parsed[:6])
+                elif hasattr(entry, "updated_parsed") and entry.updated_parsed:
+                    published = datetime(*entry.updated_parsed[:6])
+
+                # 如果无法解析时间，则保留
+                if published and published < cutoff_time:
+                    continue
+
+                items.append({
+                    "title": entry.get("title", ""),
+                    "link": entry.get("link", ""),
+                    "published": published.isoformat() if published else "",
+                    "tag": tag
+                })
+
+            return items
+
+    except Exception as e:
+        print(f"Failed to fetch RSS {url}: {e}")
+        return []
+
+
+async def collect_intelligence() -> Dict[str, List[Dict[str, str]]]:
+    """
+    并发采集四维全景金融情报
+    """
+    all_feeds = []
+
+    # 展开所有 RSS 源
+    for category, feeds in RSS_FEEDS.items():
+        for feed in feeds:
+            all_feeds.append((category, feed["url"], feed["tag"]))
+
+    # 添加自定义 RSS
+    custom_feeds = get_config_value("custom_rss_feeds", [])
+    for feed in custom_feeds:
+        all_feeds.append(("custom", feed.get("url", ""), feed.get("tag", "[CUSTOM]")))
+
+    # 并发获取所有 RSS
+    tasks = [fetch_rss_feed(url, tag) for _, url, tag in all_feeds]
+    results = await asyncio.gather(*tasks)
+
+    # 分类整理
+    intelligence = {
+        "fed_macro": [],
+        "wall_street": [],
+        "crypto_giants": [],
+        "custom": []
+    }
+
+    for (category, _, _), items in zip(all_feeds, results):
+        intelligence[category].extend(items)
+
+    # 去重（基于标题）
+    for category in intelligence:
+        seen_titles = set()
+        unique_items = []
+        for item in intelligence[category]:
+            if item["title"] not in seen_titles:
+                seen_titles.add(item["title"])
+                unique_items.append(item)
+        intelligence[category] = unique_items
+
+    return intelligence
+
+
+async def fetch_fear_greed_index() -> Dict[str, Any]:
+    """获取恐慌贪婪指数"""
+    try:
+        url = "https://api.alternative.me/fng/?limit=2"
+
+        async with make_async_client(timeout=10) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+            data = response.json()
+
+            if data.get("data"):
+                return {
+                    "today": {
+                        "value": int(data["data"][0]["value"]),
+                        "classification": data["data"][0]["value_classification"],
+                        "timestamp": data["data"][0]["timestamp"]
+                    },
+                    "yesterday": {
+                        "value": int(data["data"][1]["value"]) if len(data["data"]) > 1 else None,
+                        "classification": data["data"][1]["value_classification"] if len(data["data"]) > 1 else None
+                    }
+                }
+
+    except Exception as e:
+        print(f"Failed to fetch Fear & Greed Index: {e}")
+
+    return {"today": None, "yesterday": None}
+
+
+async def run_collection() -> Dict[str, Any]:
+    """
+    运行完整采集流程
+    """
+    symbols = get_config_value("symbols", ["BTC/USDT", "ETH/USDT", "SOL/USDT"])
+
+    # 并发采集盘面数据
+    market_tasks = [collect_market_data(symbol) for symbol in symbols]
+    market_data = await asyncio.gather(*market_tasks)
+
+    # 并发采集情报和指数
+    intelligence, fear_greed = await asyncio.gather(
+        collect_intelligence(),
+        fetch_fear_greed_index()
+    )
+
+    return {
+        "market_data": {item["symbol"]: item for item in market_data},
+        "intelligence": intelligence,
+        "fear_greed_index": fear_greed,
+        "collected_at": datetime.utcnow().isoformat()
+    }

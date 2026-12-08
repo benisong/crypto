@@ -1,0 +1,960 @@
+"""
+FastAPI 网关
+"""
+import json
+import logging
+import os
+import threading
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from fastapi import Cookie, FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse
+from pydantic import BaseModel
+
+import auth
+import storage
+from netutil import make_async_client
+from pipeline.runner import (
+    LATEST_SIGNAL_FILE,
+    execute_pipeline,
+    pipeline_state,
+    read_latest_version,
+    try_start,
+)
+from pipeline.scheduler import shutdown_scheduler, start_scheduler
+
+
+# 配置日志
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    handlers=[
+        logging.FileHandler("app.log", encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
+)
+logger = logging.getLogger(__name__)
+
+
+# 初始化存储
+storage.init_storage()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    start_scheduler()
+    try:
+        yield
+    finally:
+        shutdown_scheduler()
+
+
+app = FastAPI(title="Crypto Signal Backend", version="1.0.0", lifespan=lifespan)
+
+
+# ============ 请求模型 ============
+
+class ConfigUpdateRequest(BaseModel):
+    llm_base_url: Optional[str] = None
+    llm_api_key: Optional[str] = None
+    llm_model: Optional[str] = None
+    enable_ai: Optional[bool] = None
+    symbols: Optional[list[str]] = None
+    atr_sl_multiplier: Optional[float] = None
+    atr_tp_multiplier: Optional[float] = None
+    max_funding_rate_pct: Optional[float] = None
+    custom_rss_feeds: Optional[list[dict]] = None
+    market_fallback_exchanges: Optional[list[str]] = None
+
+
+class TestLLMRequest(BaseModel):
+    base_url: str
+    api_key: str
+    model: str
+
+
+# ============ 2FA 初始化与鉴权 ============
+
+@app.get("/manage-panel", response_class=HTMLResponse)
+async def manage_panel(request: Request):
+    """后台管理面板"""
+    if not auth.is_totp_initialized():
+        # 首次初始化页面
+        secret = auth.generate_totp_secret()
+        # 将 secret 存入 session 临时变量
+        setup_secrets[request.client.host] = secret
+        return get_setup_page(secret)
+
+    # 检查登录状态
+    session_id = request.cookies.get("session_id")
+    if not auth.verify_session(session_id):
+        return get_login_page()
+
+    return get_manage_page()
+
+
+setup_secrets = {}  # 临时存储初始化密钥
+
+
+@app.post("/api/auth/setup")
+async def setup_2fa(request: Request, response: Response, data: auth.SetupRequest):
+    """首次 2FA 初始化"""
+    # 检查是否已初始化
+    if auth.is_totp_initialized():
+        raise HTTPException(status_code=403, detail="2FA 已初始化，接口已永久关闭")
+
+    client_ip = request.client.host
+    secret = setup_secrets.get(client_ip)
+
+    if not secret:
+        raise HTTPException(status_code=400, detail="未找到初始化密钥，请刷新页面重试")
+
+    # 验证动态码
+    if not auth.verify_totp_code(secret, data.code):
+        raise HTTPException(status_code=400, detail="动态码校验失败")
+
+    # 写入配置
+    storage.set_config_value("totp_secret", secret)
+    logger.info("2FA 初始化成功")
+
+    # 创建会话
+    session_id = auth.create_session()
+
+    response.set_cookie(
+        key="session_id",
+        value=session_id,
+        max_age=30 * 24 * 3600,  # 30 天
+        httponly=True,
+        samesite="lax"
+    )
+
+    return {"success": True, "message": "初始化成功"}
+
+
+@app.post("/api/auth/login")
+async def login(request: Request, response: Response, data: auth.LoginRequest):
+    """日常登录"""
+    client_ip = request.client.host
+
+    # 限流检查
+    if not auth.check_rate_limit(client_ip):
+        raise HTTPException(status_code=429, detail="尝试过于频繁，请稍后再试")
+
+    totp_secret = storage.get_config_value("totp_secret")
+
+    if not totp_secret:
+        raise HTTPException(status_code=400, detail="2FA 未初始化")
+
+    # 验证动态码
+    if not auth.verify_totp_code(totp_secret, data.code):
+        logger.warning(f"登录失败: {client_ip}")
+        raise HTTPException(status_code=401, detail="动态码错误")
+
+    # 创建会话
+    session_id = auth.create_session()
+
+    response.set_cookie(
+        key="session_id",
+        value=session_id,
+        max_age=30 * 24 * 3600,
+        httponly=True,
+        samesite="lax"
+    )
+
+    logger.info(f"登录成功: {client_ip}")
+    return {"success": True, "message": "登录成功"}
+
+
+@app.get("/api/auth/status")
+async def auth_status(request: Request):
+    """检查登录状态"""
+    session_id = request.cookies.get("session_id")
+    is_authenticated = auth.verify_session(session_id)
+    is_initialized = auth.is_totp_initialized()
+
+    return {
+        "authenticated": is_authenticated,
+        "totp_initialized": is_initialized
+    }
+
+
+@app.post("/api/auth/logout")
+async def logout(request: Request, response: Response):
+    """登出"""
+    session_id = request.cookies.get("session_id")
+    auth.delete_session(session_id)
+    response.delete_cookie("session_id")
+    return {"success": True}
+
+
+# ============ 后台管理接口 ============
+
+@app.get("/api/admin/config")
+async def get_admin_config(request: Request, session_id: Optional[str] = Cookie(None)):
+    """获取配置"""
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+
+    config = storage.load_config()
+
+    # 脱敏处理
+    masked_config = config.copy()
+    if masked_config.get("llm_api_key"):
+        masked_config["llm_api_key"] = storage.mask_api_key(masked_config["llm_api_key"])
+
+    return masked_config
+
+
+@app.post("/api/admin/config")
+async def update_admin_config(
+    request: Request,
+    config_data: ConfigUpdateRequest,
+    session_id: Optional[str] = Cookie(None)
+):
+    """更新配置"""
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+
+    config = storage.load_config()
+
+    # 更新字段（排除 API Key 脱敏情况）
+    if config_data.llm_base_url is not None:
+        config["llm_base_url"] = config_data.llm_base_url
+    if config_data.llm_api_key is not None and "*" not in config_data.llm_api_key:
+        config["llm_api_key"] = config_data.llm_api_key
+    if config_data.llm_model is not None:
+        config["llm_model"] = config_data.llm_model
+    if config_data.enable_ai is not None:
+        config["enable_ai"] = config_data.enable_ai
+    if config_data.symbols is not None:
+        config["symbols"] = config_data.symbols
+    if config_data.atr_sl_multiplier is not None:
+        config["atr_sl_multiplier"] = config_data.atr_sl_multiplier
+    if config_data.atr_tp_multiplier is not None:
+        config["atr_tp_multiplier"] = config_data.atr_tp_multiplier
+    if config_data.max_funding_rate_pct is not None:
+        config["max_funding_rate_pct"] = config_data.max_funding_rate_pct
+    if config_data.custom_rss_feeds is not None:
+        config["custom_rss_feeds"] = config_data.custom_rss_feeds
+    if config_data.market_fallback_exchanges is not None:
+        config["market_fallback_exchanges"] = config_data.market_fallback_exchanges
+
+    storage.save_config(config)
+    logger.info("配置已更新")
+
+    return {"success": True, "config": config}
+
+
+@app.post("/api/admin/test-llm")
+async def test_llm(
+    request: Request,
+    test_data: TestLLMRequest,
+    session_id: Optional[str] = Cookie(None)
+):
+    """测试大模型连通性"""
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+
+    import httpx
+
+    url = f"{test_data.base_url.rstrip('/')}/chat/completions"
+
+    payload = {
+        "model": test_data.model,
+        "messages": [{"role": "user", "content": "Hello, please respond with 'OK'."}],
+        "max_tokens": 10
+    }
+
+    headers = {
+        "Authorization": f"Bearer {test_data.api_key}",
+        "Content-Type": "application/json"
+    }
+
+    try:
+        async with make_async_client(timeout=15) as client:
+            response = await client.post(url, json=payload, headers=headers)
+            response.raise_for_status()
+            result = response.json()
+            return {
+                "success": True,
+                "message": "连接成功",
+                "response": result["choices"][0]["message"]["content"]
+            }
+    except httpx.TimeoutException:
+        return {"success": False, "error": "连接超时"}
+    except httpx.HTTPStatusError as e:
+        return {"success": False, "error": f"HTTP {e.response.status_code}: {e.response.text[:200]}"}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.get("/api/admin/logs")
+async def get_logs(request: Request, session_id: Optional[str] = Cookie(None)):
+    """获取最近 50 行日志"""
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+
+    log_file = Path("app.log")
+    if not log_file.exists():
+        return {"logs": []}
+
+    with open(log_file, "r", encoding="utf-8") as f:
+        lines = f.readlines()[-50:]
+
+    return {"logs": lines}
+
+
+class ResetTotpRequest(BaseModel):
+    code: str
+
+
+@app.post("/api/admin/reset-totp")
+async def reset_totp(
+    request: Request,
+    reset_data: ResetTotpRequest,
+    session_id: Optional[str] = Cookie(None)
+):
+    """验证当前动态码后重置 2FA 密钥"""
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+
+    current_secret = storage.get_config_value("totp_secret")
+    if not auth.verify_totp_code(current_secret, reset_data.code):
+        raise HTTPException(status_code=400, detail="动态码错误")
+
+    # 生成新密钥
+    new_secret = auth.generate_totp_secret()
+    storage.set_config_value("totp_secret", new_secret)
+
+    logger.info("2FA 密钥已重置")
+
+    return {
+        "success": True,
+        "new_secret": new_secret,
+        "message": "密钥已重置，请重新绑定验证器"
+    }
+
+
+# ============ 看盘端接口 ============
+
+@app.post("/api/signals/refresh", status_code=202)
+async def refresh_signals(request: Request, session_id: Optional[str] = Cookie(None)):
+    """异步触发流水线刷新"""
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+
+    started, why = try_start("manual")
+    if not started:
+        raise HTTPException(status_code=409, detail=why)
+
+    def run_in_background():
+        try:
+            execute_pipeline(reason="manual")
+        except Exception as e:
+            logger.error(f"后台流水线失败: {e}")
+
+    threading.Thread(target=run_in_background, daemon=True).start()
+
+    return {"status": "started", "message": "流水线已启动"}
+
+
+@app.get("/api/signals/status")
+async def signal_status(request: Request, session_id: Optional[str] = Cookie(None)):
+    """极轻量状态接口：供前端轮询比对版本号"""
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+
+    return {
+        "is_running": pipeline_state["is_running"],
+        "current_step": pipeline_state["current_step"],
+        "latest_version": read_latest_version(),
+        "last_error": pipeline_state["last_error"],
+    }
+
+
+@app.get("/api/signals")
+async def get_signals(request: Request, session_id: Optional[str] = Cookie(None)):
+    """获取最新信号"""
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+
+    if not LATEST_SIGNAL_FILE.exists():
+        raise HTTPException(status_code=404, detail="暂无信号数据，请先触发刷新")
+
+    with open(LATEST_SIGNAL_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    return data
+
+
+@app.get("/api/signals/schema")
+async def get_schema(request: Request, session_id: Optional[str] = Cookie(None)):
+    """返回前端对接文档"""
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+
+    schema_path = Path(__file__).parent / "SCHEMA.md"
+    if not schema_path.exists():
+        raise HTTPException(status_code=404, detail="SCHEMA.md 不存在")
+
+    return PlainTextResponse(
+        schema_path.read_text(encoding="utf-8"), media_type="text/markdown; charset=utf-8"
+    )
+
+
+@app.get("/health")
+async def health():
+    """健康检查"""
+    return {"status": "healthy", "time": datetime.now(timezone.utc).isoformat()}
+
+
+# ============ HTML 页面 ============
+
+def get_setup_page(secret: str) -> str:
+    """首次初始化页面"""
+    return f"""
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>首次安全初始化</title>
+    <style>
+        * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }}
+        .container {{
+            background: white;
+            border-radius: 16px;
+            padding: 40px;
+            max-width: 600px;
+            width: 100%;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+        }}
+        h1 {{ color: #333; margin-bottom: 10px; font-size: 28px; }}
+        .subtitle {{ color: #666; margin-bottom: 30px; font-size: 14px; }}
+        .secret-box {{
+            background: #f5f5f5;
+            border: 2px solid #ddd;
+            border-radius: 8px;
+            padding: 20px;
+            margin: 20px 0;
+            text-align: center;
+        }}
+        .secret-code {{
+            font-family: 'Courier New', monospace;
+            font-size: 24px;
+            font-weight: bold;
+            letter-spacing: 2px;
+            color: #333;
+            word-break: break-all;
+            margin: 10px 0;
+        }}
+        .copy-btn {{
+            background: #667eea;
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 6px;
+            cursor: pointer;
+            margin-top: 10px;
+        }}
+        .copy-btn:hover {{ background: #5568d3; }}
+        input[type="text"] {{
+            width: 100%;
+            padding: 15px;
+            font-size: 18px;
+            text-align: center;
+            letter-spacing: 8px;
+            border: 2px solid #ddd;
+            border-radius: 8px;
+            margin: 20px 0;
+            font-family: 'Courier New', monospace;
+        }}
+        .submit-btn {{
+            width: 100%;
+            padding: 15px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border: none;
+            border-radius: 8px;
+            font-size: 16px;
+            font-weight: bold;
+            cursor: pointer;
+        }}
+        .submit-btn:hover {{ opacity: 0.9; }}
+        .steps {{ margin: 20px 0; line-height: 1.8; }}
+        .steps li {{ margin: 10px 0; color: #555; }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🔐 首次安全初始化</h1>
+        <p class="subtitle">请按照以下步骤完成 2FA 绑定</p>
+
+        <ol class="steps">
+            <li>下载验证器 App（如 Google Authenticator、1Password 等）</li>
+            <li>选择"手动输入密钥"</li>
+            <li>输入下方密钥：</li>
+        </ol>
+
+        <div class="secret-box">
+            <div style="color:#888;font-size:12px;margin-bottom:10px;">Base32 密钥</div>
+            <div class="secret-code" id="secret">{secret}</div>
+            <button class="copy-btn" onclick="copySecret()">📋 复制密钥</button>
+        </div>
+
+        <ol class="steps" start="4">
+            <li>输入 App 生成的 6 位动态码</li>
+        </ol>
+
+        <input type="text" id="code" placeholder="000000" maxlength="6">
+
+        <button class="submit-btn" onclick="submitSetup()">完成初始化</button>
+    </div>
+
+    <script>
+        function copySecret() {{
+            const secret = document.getElementById('secret').textContent;
+            navigator.clipboard.writeText(secret).then(() => {{
+                alert('密钥已复制到剪贴板');
+            }});
+        }}
+
+        async function submitSetup() {{
+            const code = document.getElementById('code').value.trim();
+            if (code.length !== 6) {{
+                alert('请输入 6 位动态码');
+                return;
+            }}
+
+            try {{
+                const res = await fetch('/api/auth/setup', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify({{ code }})
+                }});
+
+                const data = await res.json();
+
+                if (res.ok) {{
+                    alert('初始化成功！即将跳转...');
+                    window.location.href = '/manage-panel';
+                }} else {{
+                    alert('初始化失败: ' + data.detail);
+                }}
+            }} catch (e) {{
+                alert('请求失败: ' + e.message);
+            }}
+        }}
+    </script>
+</body>
+</html>
+"""
+
+
+def get_login_page() -> str:
+    """登录页面"""
+    return """
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>登录</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+        .container {
+            background: white;
+            border-radius: 16px;
+            padding: 40px;
+            max-width: 400px;
+            width: 100%;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+        }
+        h1 { color: #333; margin-bottom: 30px; text-align: center; }
+        input[type="text"] {
+            width: 100%;
+            padding: 15px;
+            font-size: 24px;
+            text-align: center;
+            letter-spacing: 8px;
+            border: 2px solid #ddd;
+            border-radius: 8px;
+            margin: 20px 0;
+            font-family: 'Courier New', monospace;
+        }
+        .submit-btn {
+            width: 100%;
+            padding: 15px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border: none;
+            border-radius: 8px;
+            font-size: 16px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+        .submit-btn:hover { opacity: 0.9; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🔐 登录验证</h1>
+        <input type="text" id="code" placeholder="000000" maxlength="6" autofocus>
+        <button class="submit-btn" onclick="submitLogin()">验证登录</button>
+    </div>
+    <script>
+        async function submitLogin() {
+            const code = document.getElementById('code').value.trim();
+            if (code.length !== 6) {
+                alert('请输入 6 位动态码');
+                return;
+            }
+
+            try {
+                const res = await fetch('/api/auth/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ code })
+                });
+
+                const data = await res.json();
+
+                if (res.ok) {
+                    window.location.href = '/manage-panel';
+                } else {
+                    alert('登录失败: ' + data.detail);
+                }
+            } catch (e) {
+                alert('请求失败: ' + e.message);
+            }
+        }
+
+        document.getElementById('code').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') submitLogin();
+        });
+    </script>
+</body>
+</html>
+"""
+
+
+def get_manage_page() -> str:
+    """管理面板页面（简化版，详见完整代码）"""
+    return """
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>后台管理</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            background: #f5f5f5;
+            padding: 20px;
+        }
+        .container { max-width: 1200px; margin: 0 auto; }
+        h1 { color: #333; margin-bottom: 30px; }
+        .card {
+            background: white;
+            border-radius: 12px;
+            padding: 24px;
+            margin-bottom: 20px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+        }
+        .card h2 { color: #667eea; font-size: 18px; margin-bottom: 16px; }
+        label { display: block; color: #666; font-size: 14px; margin: 12px 0 6px; }
+        input, select, textarea {
+            width: 100%;
+            padding: 10px;
+            border: 1px solid #ddd;
+            border-radius: 6px;
+            font-size: 14px;
+        }
+        button {
+            background: #667eea;
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 6px;
+            cursor: pointer;
+            margin-top: 12px;
+        }
+        button:hover { background: #5568d3; }
+        .btn-danger { background: #dc3545; }
+        .btn-danger:hover { background: #c82333; }
+        .btn-success { background: #28a745; }
+        .btn-success:hover { background: #218838; }
+        pre {
+            background: #f8f9fa;
+            padding: 16px;
+            border-radius: 6px;
+            overflow-x: auto;
+            font-size: 12px;
+            max-height: 400px;
+        }
+        .row { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+        @media (max-width: 768px) { .row { grid-template-columns: 1fr; } }
+        .status { padding: 8px 12px; border-radius: 4px; font-size: 14px; }
+        .status.success { background: #d4edda; color: #155724; }
+        .status.error { background: #f8d7da; color: #721c24; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🛠️ 后台管理控制台</h1>
+
+        <div class="card">
+            <h2>🤖 大模型配置</h2>
+            <label>Base URL</label>
+            <input id="llm_base_url" placeholder="https://api.deepseek.com/v1">
+            <label>API Key</label>
+            <input id="llm_api_key" type="password" placeholder="sk-...">
+            <label>模型名称</label>
+            <input id="llm_model" placeholder="deepseek-chat">
+            <label>
+                <input type="checkbox" id="enable_ai" style="width:auto;"> 启用 AI 分析
+            </label>
+            <button onclick="testLLM()" class="btn-success">测试连通性</button>
+            <button onclick="saveConfig()">保存配置</button>
+            <div id="llm_status"></div>
+        </div>
+
+        <div class="card">
+            <h2>📊 量化指标配置</h2>
+            <label>监控币种（逗号分隔）</label>
+            <input id="symbols" placeholder="BTC/USDT, ETH/USDT, SOL/USDT">
+            <div class="row">
+                <div>
+                    <label>ATR 止损倍数</label>
+                    <input id="atr_sl_multiplier" type="number" step="0.1">
+                </div>
+                <div>
+                    <label>ATR 止盈倍数</label>
+                    <input id="atr_tp_multiplier" type="number" step="0.1">
+                </div>
+            </div>
+            <label>最大资金费率阈值 (%)</label>
+            <input id="max_funding_rate_pct" type="number" step="0.01">
+            <label>备用行情源（逗号分隔，留空则只用 Binance；如 okx）</label>
+            <input id="market_fallback_exchanges" placeholder="留空">
+            <button onclick="saveConfig()">保存配置</button>
+        </div>
+
+        <div class="card">
+            <h2>📰 自定义 RSS 源</h2>
+            <label>RSS URL（每行一个）</label>
+            <textarea id="custom_rss_feeds" rows="4" placeholder="https://example.com/rss"></textarea>
+            <button onclick="saveConfig()">保存配置</button>
+        </div>
+
+        <div class="card">
+            <h2>🔐 安全设置</h2>
+            <label>验证当前动态码以重置 2FA</label>
+            <input id="reset_code" maxlength="6" placeholder="000000">
+            <button onclick="resetTotp()" class="btn-danger">重置 2FA 密钥</button>
+            <div id="reset_status"></div>
+        </div>
+
+        <div class="card">
+            <h2>📝 运行日志（最近 50 行）</h2>
+            <button onclick="loadLogs()">刷新日志</button>
+            <pre id="logs">点击"刷新日志"加载</pre>
+        </div>
+
+        <div class="card">
+            <h2>🔄 操作</h2>
+            <button onclick="triggerRefresh()">手动触发刷新</button>
+            <button onclick="logout()" class="btn-danger">登出</button>
+            <div id="refresh_status"></div>
+        </div>
+    </div>
+
+    <script>
+        async function loadConfig() {
+            try {
+                const res = await fetch('/api/admin/config');
+                if (res.status === 401) {
+                    window.location.reload();
+                    return;
+                }
+                const config = await res.json();
+
+                document.getElementById('llm_base_url').value = config.llm_base_url || '';
+                document.getElementById('llm_api_key').value = config.llm_api_key || '';
+                document.getElementById('llm_model').value = config.llm_model || '';
+                document.getElementById('enable_ai').checked = config.enable_ai !== false;
+                document.getElementById('symbols').value = (config.symbols || []).join(', ');
+                document.getElementById('atr_sl_multiplier').value = config.atr_sl_multiplier || 1.5;
+                document.getElementById('atr_tp_multiplier').value = config.atr_tp_multiplier || 3.0;
+                document.getElementById('max_funding_rate_pct').value = config.max_funding_rate_pct || 0.05;
+                document.getElementById('market_fallback_exchanges').value = (config.market_fallback_exchanges || []).join(', ');
+
+                // 自定义 RSS
+                const feeds = config.custom_rss_feeds || [];
+                document.getElementById('custom_rss_feeds').value = feeds.map(f => f.url).join('\\n');
+
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        async function saveConfig() {
+            const symbols = document.getElementById('symbols').value.split(',').map(s => s.trim()).filter(s => s);
+            const rssUrls = document.getElementById('custom_rss_feeds').value.split('\\n').map(s => s.trim()).filter(s => s);
+            const customFeeds = rssUrls.map(url => ({ url, tag: '[CUSTOM]' }));
+
+            const payload = {
+                llm_base_url: document.getElementById('llm_base_url').value,
+                llm_api_key: document.getElementById('llm_api_key').value,
+                llm_model: document.getElementById('llm_model').value,
+                enable_ai: document.getElementById('enable_ai').checked,
+                symbols: symbols,
+                atr_sl_multiplier: parseFloat(document.getElementById('atr_sl_multiplier').value),
+                atr_tp_multiplier: parseFloat(document.getElementById('atr_tp_multiplier').value),
+                max_funding_rate_pct: parseFloat(document.getElementById('max_funding_rate_pct').value),
+                custom_rss_feeds: customFeeds,
+                market_fallback_exchanges: document.getElementById('market_fallback_exchanges').value
+                    .split(',').map(s => s.trim()).filter(s => s)
+            };
+
+            try {
+                const res = await fetch('/api/admin/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                if (res.ok) {
+                    alert('配置已保存');
+                } else {
+                    alert('保存失败');
+                }
+            } catch (e) {
+                alert('请求失败: ' + e.message);
+            }
+        }
+
+        async function testLLM() {
+            const statusDiv = document.getElementById('llm_status');
+            statusDiv.innerHTML = '<div class="status">测试中...</div>';
+
+            const payload = {
+                base_url: document.getElementById('llm_base_url').value,
+                api_key: document.getElementById('llm_api_key').value,
+                model: document.getElementById('llm_model').value
+            };
+
+            try {
+                const res = await fetch('/api/admin/test-llm', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                const data = await res.json();
+
+                if (data.success) {
+                    statusDiv.innerHTML = '<div class="status success">✓ 连接成功</div>';
+                } else {
+                    statusDiv.innerHTML = '<div class="status error">✗ ' + (data.error || '连接失败') + '</div>';
+                }
+            } catch (e) {
+                statusDiv.innerHTML = '<div class="status error">✗ ' + e.message + '</div>';
+            }
+        }
+
+        async function resetTotp() {
+            const code = document.getElementById('reset_code').value.trim();
+            const statusDiv = document.getElementById('reset_status');
+
+            if (code.length !== 6) {
+                alert('请输入 6 位动态码');
+                return;
+            }
+
+            if (!confirm('确定要重置 2FA 密钥吗？旧密钥将失效')) {
+                return;
+            }
+
+            try {
+                const res = await fetch('/api/admin/reset-totp', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ code })
+                });
+
+                const data = await res.json();
+
+                if (res.ok) {
+                    statusDiv.innerHTML = '<div class="status success">新密钥: <code>' + data.new_secret + '</code><br>请立即绑定到验证器</div>';
+                } else {
+                    statusDiv.innerHTML = '<div class="status error">✗ ' + data.detail + '</div>';
+                }
+            } catch (e) {
+                statusDiv.innerHTML = '<div class="status error">✗ ' + e.message + '</div>';
+            }
+        }
+
+        async function loadLogs() {
+            try {
+                const res = await fetch('/api/admin/logs');
+                const data = await res.json();
+                document.getElementById('logs').textContent = (data.logs || []).join('');
+            } catch (e) {
+                document.getElementById('logs').textContent = '加载失败: ' + e.message;
+            }
+        }
+
+        async function triggerRefresh() {
+            const statusDiv = document.getElementById('refresh_status');
+            statusDiv.innerHTML = '<div class="status">启动中...</div>';
+
+            try {
+                const res = await fetch('/api/signals/refresh', { method: 'POST' });
+
+                if (res.status === 202) {
+                    statusDiv.innerHTML = '<div class="status success">流水线已启动，请稍后查看</div>';
+                } else if (res.status === 409) {
+                    statusDiv.innerHTML = '<div class="status error">流水线正在运行中</div>';
+                } else {
+                    statusDiv.innerHTML = '<div class="status error">启动失败</div>';
+                }
+            } catch (e) {
+                statusDiv.innerHTML = '<div class="status error">✗ ' + e.message + '</div>';
+            }
+        }
+
+        async function logout() {
+            await fetch('/api/auth/logout', { method: 'POST' });
+            window.location.href = '/manage-panel';
+        }
+
+        // 页面加载时初始化
+        loadConfig();
+    </script>
+</body>
+</html>
+"""
