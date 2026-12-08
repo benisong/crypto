@@ -271,8 +271,8 @@ NEWS_HTML = r"""<!DOCTYPE html>
     <div class="loginCard">
       <div class="ic">🔒</div>
       <h2>需要登录</h2>
-      <p>数据接口受 2FA 保护。请先在管理面板完成登录 / 初始化后，再回到本页查看数据。</p>
-      <a class="btn" href="/manage-panel">前往管理面板登录</a>
+      <p>数据接口受 2FA 保护。请先完成登录 / 初始化，登录成功后会自动返回本页。</p>
+      <a class="btn" href="/manage-panel?next=/news">前往登录</a>
     </div>
   </div>
 

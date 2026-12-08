@@ -4,6 +4,7 @@ FastAPI 网关
 import json
 import logging
 import os
+import re
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Cookie, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel
 
 import auth
@@ -78,20 +79,42 @@ class TestLLMRequest(BaseModel):
 
 # ============ 2FA 初始化与鉴权 ============
 
+# 登录后回跳地址的白名单校验：只允许站内相对路径，且不含引号/换行/反斜杠，
+# 防止开放重定向，也防止注入到登录页的 JS 字符串里逃逸。
+_NEXT_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/?=&%+-]*$")
+
+
+def _safe_next(raw: Optional[str], default: str = "/manage-panel") -> str:
+    """校验 ?next= 参数，非法值一律回退到默认页面"""
+    if not raw:
+        return default
+    if not raw.startswith("/") or raw.startswith("//"):
+        return default
+    if not _NEXT_PATH_RE.fullmatch(raw):
+        return default
+    return raw
+
+
 @app.get("/manage-panel", response_class=HTMLResponse)
-async def manage_panel(request: Request):
-    """后台管理面板"""
+async def manage_panel(request: Request, next: Optional[str] = None):
+    """后台管理面板；带 ?next= 时登录成功后回到原页面"""
+    next_url = _safe_next(next)
+
     if not auth.is_totp_initialized():
         # 首次初始化页面
         secret = auth.generate_totp_secret()
         # 将 secret 存入 session 临时变量
         setup_secrets[request.client.host] = secret
-        return get_setup_page(secret)
+        return get_setup_page(secret, next_url)
 
     # 检查登录状态
     session_id = request.cookies.get("session_id")
     if not auth.verify_session(session_id):
-        return get_login_page()
+        return get_login_page(next_url)
+
+    # 已登录且是从别的页面被带过来的，直接送回原页面
+    if next_url != "/manage-panel":
+        return RedirectResponse(next_url, status_code=303)
 
     return get_manage_page()
 
@@ -413,8 +436,8 @@ async def health():
 
 # ============ HTML 页面 ============
 
-def get_setup_page(secret: str) -> str:
-    """首次初始化页面"""
+def get_setup_page(secret: str, next_url: str = "/manage-panel") -> str:
+    """首次初始化页面；初始化成功后跳回 next_url"""
     return f"""
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -549,7 +572,7 @@ def get_setup_page(secret: str) -> str:
 
                 if (res.ok) {{
                     alert('初始化成功！即将跳转...');
-                    window.location.href = '/manage-panel';
+                    window.location.href = '{next_url}';
                 }} else {{
                     alert('初始化失败: ' + data.detail);
                 }}
@@ -563,9 +586,9 @@ def get_setup_page(secret: str) -> str:
 """
 
 
-def get_login_page() -> str:
-    """登录页面"""
-    return """
+def get_login_page(next_url: str = "/manage-panel") -> str:
+    """登录页面；登录成功后跳回 next_url"""
+    html = """
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -641,7 +664,7 @@ def get_login_page() -> str:
                 const data = await res.json();
 
                 if (res.ok) {
-                    window.location.href = '/manage-panel';
+                    window.location.href = '__NEXT_URL__';
                 } else {
                     alert('登录失败: ' + data.detail);
                 }
@@ -657,6 +680,7 @@ def get_login_page() -> str:
 </body>
 </html>
 """
+    return html.replace("__NEXT_URL__", next_url)
 
 
 def get_manage_page() -> str:
