@@ -1,9 +1,23 @@
 """
 攻守平衡版四维量化引擎（严禁未来函数）
 """
+import math
 import numpy as np
 import pandas as pd
 from typing import Dict, List, Any, Tuple
+
+
+def _round_price(value: float) -> float:
+    """
+    自适应精度四舍五入：保留 4 位有效数字，最少保留 2 位小数。
+    避免低价币（SUI、DOGE 等）止盈 1 / 止盈 2 因固定 round(x,2) 而显示相同。
+    示例：0.5637 → 0.5637，95123.4 → 95120.0，1.2345 → 1.235
+    """
+    if value == 0:
+        return 0.0
+    magnitude = math.floor(math.log10(abs(value)))
+    decimals = max(2, 3 - magnitude)
+    return round(value, decimals)
 
 
 def calculate_ema(series: pd.Series, period: int) -> pd.Series:
@@ -254,8 +268,8 @@ def calculate_entry_zone(close: float, ema21: float, atr: float, trend_direction
         entry_lower = close
 
     return {
-        "entry_upper": round(entry_upper, 2),
-        "entry_lower": round(entry_lower, 2)
+        "entry_upper": _round_price(entry_upper),
+        "entry_lower": _round_price(entry_lower)
     }
 
 
@@ -295,9 +309,9 @@ def calculate_risk_levels(close: float, atr: float, trend_direction: str, sl_mul
         position_size = "仅观察"
 
     return {
-        "stop_loss": round(sl, 2),
-        "take_profit_1": round(tp1, 2),
-        "take_profit_2": round(tp2, 2),
+        "stop_loss": _round_price(sl),
+        "take_profit_1": _round_price(tp1),
+        "take_profit_2": _round_price(tp2),
         "risk_reward_ratio": round(rr_ratio, 2),
         "position_size": position_size
     }
@@ -376,8 +390,17 @@ def generate_signal(symbol: str, market_data: Dict[str, Any], atr_sl_multiplier:
     # 计算入场区间
     entry_zone = calculate_entry_zone(close, ema21_1h, atr, trend_direction) if wait_for_pullback else None
 
-    # 计算风险位
-    risk_levels = calculate_risk_levels(close, atr, trend_direction, atr_sl_multiplier, atr_tp_multiplier)
+    # 计算风险位：震荡观望时强制清空，避免标签与建议矛盾
+    if status == "震荡观望":
+        risk_levels = {
+            "stop_loss": None,
+            "take_profit_1": None,
+            "take_profit_2": None,
+            "risk_reward_ratio": None,
+            "position_size": "空仓观望"
+        }
+    else:
+        risk_levels = calculate_risk_levels(close, atr, trend_direction, atr_sl_multiplier, atr_tp_multiplier)
 
     # 获取最近 24 根 1H K线用于前端绘图
     recent_1h = df_1h.tail(24)[["timestamp", "close"]].values.tolist()
