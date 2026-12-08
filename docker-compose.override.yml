@@ -1,0 +1,15 @@
+# ============================================================
+# 数据看板 /news —— 附加挂载与启动命令（新增文件）
+# 不修改 docker-compose.yml / server.py 等任何既有文件。
+# docker compose 会自动合并本 override 文件。
+#
+# 原理：news.py 通过 `from server import app` 复用同一个 FastAPI 应用对象，
+#       因此 /health、/manage-panel、/api/* 等既有路由完全保持不变，
+#       只是额外多了只读的 /news 与 /news/history。
+# ============================================================
+services:
+  crypto-signal:
+    volumes:
+      - ./data:/app/data
+      - ./news.py:/app/news.py:ro
+    command: ["uvicorn", "news:app", "--host", "0.0.0.0", "--port", "8000"]
