@@ -522,13 +522,6 @@ async def get_morning_report(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/signals/status")
-        "current_step": pipeline_state["current_step"],
-        "latest_version": read_latest_version(),
-        "last_error": pipeline_state["last_error"],
-    }
-
-
 @app.get("/api/signals")
 async def get_signals(request: Request, session_id: Optional[str] = Cookie(None)):
     """获取最新信号"""
