@@ -33,8 +33,11 @@ else
 fi
 
 echo "==> 准备数据目录"
-mkdir -p data
-chmod 700 data
+# 2.0 版本：数据目录改为宿主机用户目录
+DATA_DIR="${HOME}/crypto-signal-data"
+mkdir -p "${DATA_DIR}"
+chmod 700 "${DATA_DIR}"
+echo "   数据目录: ${DATA_DIR}"
 
 echo "==> 构建并启动容器"
 $COMPOSE up -d --build

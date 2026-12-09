@@ -393,6 +393,137 @@ async def signal_status(request: Request, session_id: Optional[str] = Cookie(Non
     return {
         "is_running": pipeline_state["is_running"],
         "current_step": pipeline_state["current_step"],
+        "version": read_latest_version(),
+    }
+
+
+# ============ 2.0 新增 API：多周期数据查询 ============
+
+@app.get("/api/signals/periods")
+async def get_multi_period_signals(
+    request: Request,
+    symbol: str,
+    period: str = "1h",
+    session_id: Optional[str] = Cookie(None)
+):
+    """
+    多周期 K 线查询
+    period: 1h, 4h, 1d, 7d, 30d
+    """
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+
+    try:
+        from database import DatabaseManager
+        from pipeline.kline_aggregator import KlineAggregator
+        from pipeline.runner import DB_PATH
+
+        db = DatabaseManager(DB_PATH)
+        aggregator = KlineAggregator(db)
+
+        ohlcv = aggregator.get_multi_period_ohlcv(symbol, period, bars=120)
+        trend = aggregator.calculate_trend_indicators(ohlcv)
+
+        return {
+            "symbol": symbol,
+            "period": period,
+            "ohlcv": ohlcv,
+            "indicators": trend,
+        }
+    except Exception as e:
+        logger.error(f"[多周期查询] 失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class AIAnalysisRequest(BaseModel):
+    symbol: str
+    period: str = "4h"
+
+
+@app.post("/api/signals/analyze")
+async def trigger_ai_analysis(
+    request: Request,
+    analysis_req: AIAnalysisRequest,
+    session_id: Optional[str] = Cookie(None)
+):
+    """
+    按需触发 AI 深度分析（带 1 小时缓存）
+    """
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+
+    try:
+        from database import DatabaseManager
+        from pipeline.ai_cache_manager import AICacheManager
+        from pipeline.kline_aggregator import KlineAggregator
+        from pipeline.strategy_4h1h import Strategy4H1H
+        from pipeline.collectors import collect_intelligence, fetch_fear_greed_index
+        from pipeline.runner import DB_PATH
+
+        db = DatabaseManager(DB_PATH)
+        aggregator = KlineAggregator(db)
+        strategy = Strategy4H1H(aggregator)
+
+        # 计算信号
+        atr_sl = float(storage.get_config_value("atr_sl_multiplier", 1.5))
+        atr_tp = float(storage.get_config_value("atr_tp_multiplier", 3.0))
+        signal = strategy.generate_signal(analysis_req.symbol, atr_sl, atr_tp)
+
+        # 获取情报
+        intelligence = await collect_intelligence()
+        fear_greed = await fetch_fear_greed_index()
+
+        # AI 分析（带缓存）
+        cache_manager = AICacheManager(db)
+        analysis = await cache_manager.get_or_generate_ai_analysis(
+            analysis_req.symbol, analysis_req.period, intelligence, fear_greed, signal
+        )
+
+        return {
+            "symbol": analysis_req.symbol,
+            "period": analysis_req.period,
+            "signal": signal,
+            "ai_analysis": analysis,
+        }
+    except Exception as e:
+        logger.error(f"[AI 分析] 失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/morning-report")
+async def get_morning_report(
+    request: Request,
+    date: Optional[str] = None,
+    session_id: Optional[str] = Cookie(None)
+):
+    """
+    获取每日早报（默认今日）
+    """
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+
+    try:
+        from database import DatabaseManager
+        from pipeline.runner import DB_PATH
+        from datetime import datetime, timezone
+
+        if not date:
+            date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        db = DatabaseManager(DB_PATH)
+        report = db.get_morning_report(date)
+
+        if not report:
+            return {"error": "Report not found", "date": date}
+
+        return report
+    except Exception as e:
+        logger.error(f"[早报查询] 失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/signals/status")
+        "current_step": pipeline_state["current_step"],
         "latest_version": read_latest_version(),
         "last_error": pipeline_state["last_error"],
     }
