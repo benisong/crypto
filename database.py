@@ -280,14 +280,19 @@ class DatabaseManager:
             cursor.execute("DELETE FROM ai_cache WHERE expires_at < ?", (now_iso,))
             deleted_cache = cursor.rowcount
 
-            # VACUUM 释放空间
-            conn.execute("VACUUM")
+        # VACUUM 必须在事务之外执行：SQLite 禁止在事务内 VACUUM
+        # (原代码把 VACUUM 放在 transaction 块内 -> "cannot VACUUM from within a transaction")
+        # 且 VACUUM 属可选维护操作，失败不应中断流水线。
+        try:
+            self.conn.execute("VACUUM")
+        except Exception as e:
+            logger.warning(f"[清理] VACUUM 跳过: {e}")
 
-            return {
-                "klines_30m_deleted": deleted_30m,
-                "klines_1d_deleted": deleted_1d,
-                "ai_cache_expired": deleted_cache,
-            }
+        return {
+            "klines_30m_deleted": deleted_30m,
+            "klines_1d_deleted": deleted_1d,
+            "ai_cache_expired": deleted_cache,
+        }
 
     def get_database_size(self) -> int:
         """返回数据库文件大小（字节）"""

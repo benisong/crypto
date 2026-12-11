@@ -72,9 +72,19 @@ def read_latest_version() -> int:
 
 def atomic_write_json(filepath: Path, data: Dict[str, Any]):
     """原子化写入：先写临时文件再 os.replace"""
+    def _default(o):
+        # 兜底：把 numpy 标量(bool_/float64/int64…)转为原生类型，避免 json 序列化报错
+        try:
+            import numpy as np  # noqa
+            if isinstance(o, np.generic):
+                return o.item()
+        except Exception:
+            pass
+        raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
+
     temp_path = filepath.with_suffix(filepath.suffix + ".tmp")
     with open(temp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+        json.dump(data, f, indent=2, ensure_ascii=False, default=_default)
         f.flush()
         os.fsync(f.fileno())
     os.replace(temp_path, filepath)

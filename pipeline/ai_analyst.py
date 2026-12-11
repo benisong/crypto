@@ -106,20 +106,40 @@ async def generate_briefing(
             signals_summary += f"\n{symbol}: 数据异常"
             continue
 
-        signals_summary += f"""
+        # 兼容 V2（direction_4h/timing_1h）与旧结构（status/total_score）
+        d4 = signal.get("direction_4h") or {}
+        t1 = signal.get("timing_1h") or {}
+        if d4 or t1:
+            _dir_map = {"bullish": "多头", "bearish": "空头", "neutral": "震荡"}
+            status = _dir_map.get(d4.get("direction"), "未知")
+            price = t1.get("close", signal.get("current_price"))
+            signals_summary += f"""
 {symbol}:
-- 状态: {signal['status']}
-- 综合评分: {signal['total_score']}
-- 当前价格: ${signal['current_price']}
+- 4H 方向: {status}（趋势强度 {d4.get('trend_strength', '未知')}, ADX {d4.get('adx')}）
+- 4H EMA: EMA21 {d4.get('ema21')} / EMA55 {d4.get('ema55')} / EMA144 {d4.get('ema144')}
+- 1H RSI: {t1.get('rsi')}（{t1.get('rsi_signal', '')}）
+- 1H MACD柱: {t1.get('macd_hist')}（{t1.get('macd_signal', '')}）
+- 1H 布林带位置: {t1.get('bb_position', '')}（%B {t1.get('bb_pct_b')}）
+- 当前价格: ${price}
 """
-        if signal.get("wait_for_pullback") and signal.get("entry_zone"):
+        else:
+            signals_summary += f"""
+{symbol}:
+- 状态: {signal.get('status', '未知')}
+- 综合评分: {signal.get('total_score')}
+- 当前价格: ${signal.get('current_price')}
+"""
+        if signal.get("wait_for_pullback"):
+            signals_summary += "- 提示: 建议等待回踩/反弹再入场\n"
+        if signal.get("entry_zone"):
             ez = signal["entry_zone"]
             signals_summary += f"- 建议入场区间: ${ez['entry_lower']} - ${ez['entry_upper']}\n"
 
-        if signal["risk_levels"].get("stop_loss"):
+        if (signal.get("risk_levels") or {}).get("stop_loss"):
             rl = signal["risk_levels"]
-            signals_summary += f"- 止损: ${rl['stop_loss']}, 止盈1: ${rl['take_profit_1']}, 止盈2: ${rl['take_profit_2']}\n"
-            signals_summary += f"- 盈亏比: {rl['risk_reward_ratio']}, 仓位: {rl['position_size']}\n"
+            signals_summary += f"- 止损: ${rl.get('stop_loss')}, 止盈1: ${rl.get('take_profit_1')}, 止盈2: ${rl.get('take_profit_2')}\n"
+            if rl.get("risk_reward_ratio") is not None:
+                signals_summary += f"- 盈亏比: {rl.get('risk_reward_ratio')}, 仓位: {rl.get('position_size')}\n"
 
     # 构建完整 prompt
     user_prompt = f"""

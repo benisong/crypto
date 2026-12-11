@@ -58,7 +58,7 @@ class Strategy4H1H:
         is_consolidating = is_tight and volume_shrink
 
         return {
-            "is_consolidating": is_consolidating,
+            "is_consolidating": bool(is_consolidating),
             "ma_range_pct": float(ma_range * 100),
             "volume_ratio": (
                 float(latest["volume"] / latest["volume_ma20"])
@@ -74,7 +74,7 @@ class Strategy4H1H:
         """
         4H 周期：判断大方向（EMA21/55/144 排列 + ADX 趋势强度）
         """
-        ohlcv_4h = self.aggregator.get_multi_period_ohlcv(symbol, "4h", bars=120)
+        ohlcv_4h = self.aggregator.get_multi_period_ohlcv(symbol, "4h", bars=200)
 
         if not ohlcv_4h or len(ohlcv_4h) < 144:
             return {"direction": "neutral", "error": "Insufficient 4H data"}

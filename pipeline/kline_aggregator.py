@@ -59,7 +59,7 @@ class KlineAggregator:
             SUM(volume) as volume
         FROM hourly_agg
         GROUP BY symbol, hour_time
-        ORDER BY hour_time DESC
+        ORDER BY hour_time ASC
         """
 
         cursor = self.db.conn.cursor()
@@ -86,7 +86,7 @@ class KlineAggregator:
             "close": "last",
             "volume": "sum",
         }
-        df_4h = df.resample("4H", label="left", closed="left").agg(agg_dict)
+        df_4h = df.resample("4h", label="left", closed="left").agg(agg_dict)
         df_4h = df_4h.dropna()
 
         result = df_4h.reset_index().to_dict("records")
