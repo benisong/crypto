@@ -318,7 +318,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
       </div>
       <div id="calcMsg" class="calcmsg"></div>
       <div id="calcOut"></div>
-      <div class="calcfoot">止盈止损取当前信号价位；亏损按止损价成交估算，不含手续费、资金费与滑点。杠杆越高，允许的保证金越小（受 5% 亏损上限约束）。</div>
+      <div class="calcfoot">止盈止损取当前信号价位；金额按止损/止盈价成交估算，不含手续费、资金费与滑点。每天做 1–2 单时，优先止损距离小、盈亏比高的币种。杠杆越高，允许的入场金额越小（受 5% 亏损上限约束）。</div>
     </div>
   </section>
 
@@ -653,7 +653,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
         +'<div class="cr3">'
           +cell("开仓价", fmtPrice(P), "信号价")
           +cell("止损价", fmtPrice(rl.stop_loss), "距开仓 "+pctFmt(riskPct), "#dc2626")
-          +cell("1% 仓位亏损", "-"+money(lossMin), "占余额 "+pctFmt(lossMin/B), "#dc2626")
+          +cell("1% 入场亏损", "-"+money(lossMin), "占余额 "+pctFmt(lossMin/B), "#dc2626")
         +'</div>'
         +'<div class="cwarn">只投 1%（'+money(mMin)+'）时，止损亏损已达余额的 '+pctFmt(lossMin/B)+'，超过 5% 上限。建议杠杆 ≤ '+Math.floor(maxLev)+'x，或跳过该信号。</div>'
         +'</div>' };
@@ -668,18 +668,18 @@ NEWS_HTML = r"""<!DOCTYPE html>
     return { ok:true, riskPct:riskPct, maxLev:maxLev, html:
       '<div class="calccard">'
       +'<div class="ch"><b>'+esc(sym)+'</b>'+badge
-      +'<span class="cm">保证金 <b>'+money(m)+'</b> · '+(m/B*100).toFixed(2)+'%'+tag+'</span></div>'
+      +'<span class="cm">入场金额 <b>'+money(m)+'</b> · '+(m/B*100).toFixed(2)+'%'+tag+'</span></div>'
       +'<div class="cr3">'
         +cell("开仓价", fmtPrice(P), "信号价")
-        +cell("止损价", fmtPrice(rl.stop_loss), "距开仓 "+pctFmt(riskPct), "#dc2626")
+        +cell("止损金额", "-"+money(loss), "止损价 "+fmtPrice(rl.stop_loss)+" · 亏 "+pctFmt(loss/B), "#dc2626")
         +cell("开仓数量", qtyFmt(qty), esc(sym.split("/")[0])+" · 名义 "+money(notional))
       +'</div>'
       +'<div class="cr3">'
-        +cell("止损亏损", "-"+money(loss), "占余额 "+pctFmt(loss/B), "#dc2626")
-        +cell("止盈1", tp1!=null?fmtPrice(tp1):"—", tp1!=null?("+"+money(p1)+" · "+pctFmt(p1/B)):"", "#15803d")
-        +cell("止盈2", tp2!=null?fmtPrice(tp2):"—", tp2!=null?("+"+money(p2)+" · "+pctFmt(p2/B)):"", "#15803d")
+        +cell("止盈1金额", tp1!=null?("+"+money(p1)):"—", tp1!=null?(fmtPrice(tp1)+" · 赚 "+pctFmt(p1/B)):"", "#15803d")
+        +cell("止盈2金额", tp2!=null?("+"+money(p2)):"—", tp2!=null?(fmtPrice(tp2)+" · 赚 "+pctFmt(p2/B)):"", "#15803d")
+        +cell("盈亏比", (rr!=null?rr.toFixed(2):"—"), "止盈1 / 止损")
       +'</div>'
-      +'<div class="cf"><span>盈亏比 <b>'+(rr!=null?rr.toFixed(2):"—")+'</b></span><span>名义仓位 <b>'+money(notional)+'</b></span><span>单笔占比 <b>'+(m/B*100).toFixed(2)+'%</b></span></div>'
+      +'<div class="cf"><span>入场金额 <b>'+money(m)+'</b></span><span>名义仓位 <b>'+money(notional)+'</b></span><span>亏损占余额 <b>'+pctFmt(loss/B)+'</b></span></div>'
       +'</div>' };
   }
   function recomputeCalc(){
@@ -703,7 +703,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
     if(!cards.length){ msg.className="calcmsg"; msg.textContent="当前信号里没有明确的多/空方向，暂不需要计算仓位。"; out.innerHTML=""; return; }
     msg.className = notes.length ? "calcmsg err" : "calcmsg";
     msg.textContent = notes.length ? notes.join("；") :
-      ("本金 "+money(B)+" · "+L+"x · 单笔保证金按 "+(inp.pct>0?(inp.pct+"%"):"1%–3%")+" 计，止损亏损不超过余额的 5%（"+money(0.05*B)+"）");
+      ("本金 "+money(B)+" · "+L+"x · 单笔入场金额按 "+(inp.pct>0?(inp.pct+"%"):"1%–3%")+" 计，止损亏损不超过余额的 5%（"+money(0.05*B)+"）");
     out.innerHTML='<div class="calcgrid">'+cards.join("")+'</div>';
   }
 
