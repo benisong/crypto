@@ -216,6 +216,11 @@ NEWS_HTML = r"""<!DOCTYPE html>
   .fld input{padding:9px 11px;border:1px solid var(--line);border-radius:10px;font-size:14px;font-weight:700;
     font-family:var(--mono);color:#111827;background:#fff;outline:none;box-shadow:var(--shadow-sm);width:100%}
   .fld input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(79,107,255,.12)}
+  .levpick{display:flex;gap:5px;margin-top:1px}
+  .levpick button{flex:1;padding:5px 0;font-size:11px;font-weight:800;border-radius:8px;color:var(--dim);
+    background:#fff;border:1px solid var(--line);box-shadow:none;font-family:var(--mono)}
+  .levpick button:hover{border-color:var(--accent);color:var(--accent)}
+  .levpick button.on{background:var(--accent);border-color:var(--accent);color:#fff}
   .calcmsg{font-size:12px;color:var(--dim);font-weight:600;margin:11px 0 10px}
   .calcmsg.err{color:#b91c1c}
   .calcfoot{font-size:10.5px;color:var(--dim2);margin-top:9px;font-family:var(--mono);line-height:1.6}
@@ -305,7 +310,8 @@ NEWS_HTML = r"""<!DOCTYPE html>
         <label class="fld"><span>账户余额 (USDT)</span>
           <input id="calcBal" type="number" min="0" step="0.01" inputmode="decimal" placeholder="1000"></label>
         <label class="fld"><span>杠杆倍数</span>
-          <input id="calcLev" type="number" min="1" max="125" step="1" inputmode="numeric" placeholder="10"></label>
+          <input id="calcLev" type="number" min="1" max="125" step="1" inputmode="numeric" placeholder="10" value="10">
+          <div class="levpick"><button type="button" data-lev="10">10x</button><button type="button" data-lev="15">15x</button><button type="button" data-lev="20">20x</button></div></label>
         <label class="fld"><span>单笔占比</span>
           <select id="calcPct" class="sel">
             <option value="0">自动（1%–3%）</option>
@@ -629,12 +635,21 @@ NEWS_HTML = r"""<!DOCTYPE html>
   function pctFmt(v){ return (v*100).toFixed(2)+"%"; }
   function bindCalc(){
     ["calcBal","calcLev","calcPct"].forEach(function(id){ var el=$(id); if(!el) return;
+      el.addEventListener("input", syncLevPick); el.addEventListener("change", syncLevPick);
       el.addEventListener("input", recomputeCalc); el.addEventListener("change", recomputeCalc); });
+    document.querySelectorAll(".levpick button").forEach(function(b){
+      b.addEventListener("click", function(){ $("calcLev").value=b.getAttribute("data-lev"); syncLevPick(); recomputeCalc(); });
+    });
+  }
+  function syncLevPick(){
+    var el=$("calcLev"), v=el?parseFloat(el.value):NaN;
+    document.querySelectorAll(".levpick button").forEach(function(b){
+      b.classList.toggle("on", parseFloat(b.getAttribute("data-lev"))===v); });
   }
   function renderCalc(data){
     STATE.data=data; var sec=$("calcSec"); if(!sec) return;
     sec.classList.remove("hidden");
-    if(!STATE.calcBound){ bindCalc(); STATE.calcBound=true; }
+    if(!STATE.calcBound){ bindCalc(); STATE.calcBound=true; syncLevPick(); }
     recomputeCalc();
   }
   function calcCard(sym, dir, P, rl, B, L, inp){
