@@ -203,6 +203,39 @@ NEWS_HTML = r"""<!DOCTYPE html>
   .fng .scale{display:flex;justify-content:space-between;font-size:10px;color:var(--dim2);font-family:var(--mono)}
   .fng .yest{margin-top:3px;font-size:12px;color:var(--dim);font-weight:600}
 
+
+  /* position sizing calculator */
+  .calcsec{max-width:1400px;margin:0 auto;padding:18px 18px 0}
+  .calc{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);padding:16px 17px}
+  .calchead{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+  .calchead .t{font-size:15px;font-weight:800;color:#111827}
+  .calchead .s{font-size:11.5px;color:var(--dim2);font-weight:600}
+  .calcform{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+  .fld{display:flex;flex-direction:column;gap:5px}
+  .fld>span{font-size:11px;font-weight:700;color:var(--dim)}
+  .fld input{padding:9px 11px;border:1px solid var(--line);border-radius:10px;font-size:14px;font-weight:700;
+    font-family:var(--mono);color:#111827;background:#fff;outline:none;box-shadow:var(--shadow-sm);width:100%}
+  .fld input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(79,107,255,.12)}
+  .calcmsg{font-size:12px;color:var(--dim);font-weight:600;margin:11px 0 10px}
+  .calcmsg.err{color:#b91c1c}
+  .calcfoot{font-size:10.5px;color:var(--dim2);margin-top:9px;font-family:var(--mono);line-height:1.6}
+  .calcgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:12px}
+  .calccard{background:#f9fbff;border:1px solid var(--line2);border-radius:12px;padding:12px 13px}
+  .calccard .ch{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:9px;font-size:14px}
+  .calccard .ch b{font-weight:800;color:#111827}
+  .calccard .cm{margin-left:auto;font-size:11px;color:var(--dim);font-weight:600;font-family:var(--mono)}
+  .calccard .cr3{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-bottom:7px}
+  .calccard .risk{padding:7px 8px}
+  .calccard .rv{font-size:12px;white-space:nowrap}
+  .calccard .rs{font-size:9.5px;color:var(--dim2);font-family:var(--mono);margin-top:3px}
+  .calccard .cf{display:flex;gap:12px;flex-wrap:wrap;font-size:10.5px;color:var(--dim2);font-family:var(--mono);padding-top:7px;border-top:1px dashed var(--line)}
+  .calccard .cf b{color:#33404f}
+  .cnote{font-size:9.5px;color:#ea580c;font-family:var(--mono);margin-left:4px}
+  .calccard.warn{background:#fffaf5;border-color:#fed7aa}
+  .cwarn{background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;font-size:11.5px;line-height:1.6;padding:8px 10px;border-radius:8px;margin-top:2px}
+  .badge-sm{display:inline-block;font-size:10px;font-weight:800;padding:1px 6px;border-radius:5px;border:1px solid;margin-left:5px;vertical-align:middle;font-family:var(--mono)}
+  @media(max-width:640px){ .calcsec{padding:14px 14px 0} }
+
   /* history */
   .hist{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:2px;box-shadow:var(--shadow);overflow-x:auto;-webkit-overflow-scrolling:touch}
   table.ht{width:100%;border-collapse:collapse;font-size:12.5px;min-width:560px}
@@ -261,6 +294,34 @@ NEWS_HTML = r"""<!DOCTYPE html>
     <button id="applyBtn">加载新数据</button>
   </div>
 
+
+  <section id="calcSec" class="calcsec hidden">
+    <div class="calc">
+      <div class="calchead">
+        <span class="t">🧮 带单仓位计算</span>
+        <span class="s">按当前信号测算：单笔保证金占余额 1%–3%，单笔止损亏损不超过 5%</span>
+      </div>
+      <div class="calcform">
+        <label class="fld"><span>账户余额 (USDT)</span>
+          <input id="calcBal" type="number" min="0" step="0.01" inputmode="decimal" placeholder="1000"></label>
+        <label class="fld"><span>杠杆倍数</span>
+          <input id="calcLev" type="number" min="1" max="125" step="1" inputmode="numeric" placeholder="10"></label>
+        <label class="fld"><span>单笔占比</span>
+          <select id="calcPct" class="sel">
+            <option value="0">自动（1%–3%）</option>
+            <option value="1">1%</option>
+            <option value="1.5">1.5%</option>
+            <option value="2">2%</option>
+            <option value="2.5">2.5%</option>
+            <option value="3">3%</option>
+          </select></label>
+      </div>
+      <div id="calcMsg" class="calcmsg"></div>
+      <div id="calcOut"></div>
+      <div class="calcfoot">止盈止损取当前信号价位；亏损按止损价成交估算，不含手续费、资金费与滑点。杠杆越高，允许的保证金越小（受 5% 亏损上限约束）。</div>
+    </div>
+  </section>
+
   <div id="loginOverlay" class="overlay hidden">
     <div class="loginCard">
       <div class="ic">🔒</div>
@@ -281,7 +342,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
 <script>
 (function(){
   "use strict";
-  var STATE = { data:null, version:0, authed:false, polling:false, timer:null, mpSymbol:null, mpPeriod:"4h" };
+  var STATE = { data:null, version:0, authed:false, polling:false, timer:null, mpSymbol:null, mpPeriod:"4h", calcBound:false };
 
   function $(id){ return document.getElementById(id); }
   function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g,function(c){
@@ -557,6 +618,95 @@ NEWS_HTML = r"""<!DOCTYPE html>
       +'<div class="hist"><table class="ht"><thead><tr><th>生成时间 (UTC)</th><th>情绪</th><th>各币种</th></tr></thead><tbody>'+rows+'</tbody></table></div></div>';
   }
 
+
+  // ===== 带单仓位计算 =====
+  function calcInputs(){
+    var b=parseFloat($("calcBal").value), l=parseFloat($("calcLev").value), p=parseFloat($("calcPct").value);
+    return { bal:(isFinite(b)&&b>0)?b:0, lev:(isFinite(l)&&l>0)?l:0, pct:(isFinite(p)&&p>0)?p:0 };
+  }
+  function money(v){ return "$"+Number(v).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}); }
+  function qtyFmt(q){ if(!isFinite(q)) return "—"; if(q>=1000) return q.toFixed(1); if(q>=1) return q.toFixed(3); return q.toPrecision(4); }
+  function pctFmt(v){ return (v*100).toFixed(2)+"%"; }
+  function bindCalc(){
+    ["calcBal","calcLev","calcPct"].forEach(function(id){ var el=$(id); if(!el) return;
+      el.addEventListener("input", recomputeCalc); el.addEventListener("change", recomputeCalc); });
+  }
+  function renderCalc(data){
+    STATE.data=data; var sec=$("calcSec"); if(!sec) return;
+    sec.classList.remove("hidden");
+    if(!STATE.calcBound){ bindCalc(); STATE.calcBound=true; }
+    recomputeCalc();
+  }
+  function calcCard(sym, dir, P, rl, B, L, inp){
+    var d=Math.abs(P-rl.stop_loss); if(!(d>0)) return null;
+    var riskPct=d/P, mMin=B*0.01, mMax=B*0.03, maxLev=5/riskPct, mCap=(0.05*B)/(L*riskPct);
+    var ds=dirStyle(dir), badge='<span class="badge-sm" style="color:'+ds.c+';background:'+ds.bg+';border-color:'+ds.b+'">'+esc(ds.l)+'</span>';
+    var cell=function(k,v,sub,color){ return '<div class="risk"><div class="rk">'+k+'</div>'
+      +'<div class="rv"'+(color?' style="color:'+color+'"':'')+'>'+v+'</div>'
+      +(sub?'<div class="rs">'+sub+'</div>':'')+'</div>'; };
+    // 1% 仓位都会超过 5% 亏损上限 → 直接判为不可行，不给出下单金额
+    var lossMin=mMin*L*riskPct;
+    if(lossMin > 0.05*B){
+      return { ok:false, riskPct:riskPct, maxLev:maxLev, html:
+        '<div class="calccard warn">'
+        +'<div class="ch"><b>'+esc(sym)+'</b>'+badge+'<span class="cm" style="color:#dc2626">当前 '+L+'x 不可行</span></div>'
+        +'<div class="cr3">'
+          +cell("开仓价", fmtPrice(P), "信号价")
+          +cell("止损价", fmtPrice(rl.stop_loss), "距开仓 "+pctFmt(riskPct), "#dc2626")
+          +cell("1% 仓位亏损", "-"+money(lossMin), "占余额 "+pctFmt(lossMin/B), "#dc2626")
+        +'</div>'
+        +'<div class="cwarn">只投 1%（'+money(mMin)+'）时，止损亏损已达余额的 '+pctFmt(lossMin/B)+'，超过 5% 上限。建议杠杆 ≤ '+Math.floor(maxLev)+'x，或跳过该信号。</div>'
+        +'</div>' };
+    }
+    var m, capped=false;
+    if(inp.pct>0){ m=B*inp.pct/100; if(m>mCap){ m=mCap; capped=true; } }
+    else { m=Math.min(mMax,mCap); if(mCap<mMax) capped=true; }
+    var qty=m*L/P, notional=m*L, loss=qty*d, tp1=rl.take_profit_1, tp2=rl.take_profit_2;
+    var p1=(tp1!=null)?qty*Math.abs(tp1-P):null, p2=(tp2!=null)?qty*Math.abs(tp2-P):null;
+    var rr=(tp1!=null)?Math.abs(tp1-P)/d:null;
+    var tag = capped?'<span class="cnote">已按 5% 亏损上限下调</span>':'';
+    return { ok:true, riskPct:riskPct, maxLev:maxLev, html:
+      '<div class="calccard">'
+      +'<div class="ch"><b>'+esc(sym)+'</b>'+badge
+      +'<span class="cm">保证金 <b>'+money(m)+'</b> · '+(m/B*100).toFixed(2)+'%'+tag+'</span></div>'
+      +'<div class="cr3">'
+        +cell("开仓价", fmtPrice(P), "信号价")
+        +cell("止损价", fmtPrice(rl.stop_loss), "距开仓 "+pctFmt(riskPct), "#dc2626")
+        +cell("开仓数量", qtyFmt(qty), esc(sym.split("/")[0])+" · 名义 "+money(notional))
+      +'</div>'
+      +'<div class="cr3">'
+        +cell("止损亏损", "-"+money(loss), "占余额 "+pctFmt(loss/B), "#dc2626")
+        +cell("止盈1", tp1!=null?fmtPrice(tp1):"—", tp1!=null?("+"+money(p1)+" · "+pctFmt(p1/B)):"", "#15803d")
+        +cell("止盈2", tp2!=null?fmtPrice(tp2):"—", tp2!=null?("+"+money(p2)+" · "+pctFmt(p2/B)):"", "#15803d")
+      +'</div>'
+      +'<div class="cf"><span>盈亏比 <b>'+(rr!=null?rr.toFixed(2):"—")+'</b></span><span>名义仓位 <b>'+money(notional)+'</b></span><span>单笔占比 <b>'+(m/B*100).toFixed(2)+'%</b></span></div>'
+      +'</div>' };
+  }
+  function recomputeCalc(){
+    var out=$("calcOut"), msg=$("calcMsg"), data=STATE.data; if(!out||!msg) return;
+    var inp=calcInputs();
+    if(!data||!data.signals){ out.innerHTML=""; return; }
+    if(!inp.bal||!inp.lev){
+      msg.className="calcmsg";
+      msg.textContent="输入账户余额和杠杆倍数后，这里会按当前信号给出每笔建议仓位、开仓价与止盈止损。";
+      out.innerHTML=""; return;
+    }
+    var B=inp.bal, L=inp.lev, cards=[], notes=[];
+    Object.keys(data.signals).sort().forEach(function(sym){
+      var sig=data.signals[sym]; if(!sig||sig.error||!isV2Signal(sig)) return;
+      var dir=(sig.direction_4h||{}).direction; if(dir!=="bullish"&&dir!=="bearish") return;
+      var P=getPrice(sig), rl=sig.risk_levels||{}; if(P==null||rl.stop_loss==null) return;
+      var c=calcCard(sym, dir, P, rl, B, L, inp); if(!c) return;
+      cards.push(c.html);
+      if(!c.ok){ notes.push(sym+" 在 "+L+"x 下超出 5% 亏损上限（建议 ≤ "+Math.floor(c.maxLev)+"x）"); }
+    });
+    if(!cards.length){ msg.className="calcmsg"; msg.textContent="当前信号里没有明确的多/空方向，暂不需要计算仓位。"; out.innerHTML=""; return; }
+    msg.className = notes.length ? "calcmsg err" : "calcmsg";
+    msg.textContent = notes.length ? notes.join("；") :
+      ("本金 "+money(B)+" · "+L+"x · 单笔保证金按 "+(inp.pct>0?(inp.pct+"%"):"1%–3%")+" 计，止损亏损不超过余额的 5%（"+money(0.05*B)+"）");
+    out.innerHTML='<div class="calcgrid">'+cards.join("")+'</div>';
+  }
+
   function renderAll(data){
     var html=''
       + renderOverview(data)
@@ -566,6 +716,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
       + renderIntel(data.intelligence)
       + renderFng(data.fear_greed);
     $("content").innerHTML=html;
+    renderCalc(data);
     $("genPill").classList.remove("hidden"); $("genPill").textContent="生成 "+timeAgo(data.generated_at);
     var conn=$("conn"); conn.className="pill ok"; conn.textContent="● 已连接";
     bindMP();
@@ -578,14 +729,14 @@ NEWS_HTML = r"""<!DOCTYPE html>
   }
 
   function setConn(ok,text){ var c=$("conn"); c.className="pill "+(ok?"ok":"err"); c.textContent="● "+text; }
-  function showLogin(){ STATE.authed=false; $("loginOverlay").classList.remove("hidden"); setConn(false,"未登录"); }
+  function showLogin(){ STATE.authed=false; $("loginOverlay").classList.remove("hidden"); var cs=$("calcSec"); if(cs) cs.classList.add("hidden"); setConn(false,"未登录"); }
 
   async function loadData(){
     var res;
     try{ res=await fetch("/api/signals",{credentials:"include",cache:"no-store"}); }
     catch(e){ setConn(false,"请求失败"); return; }
     if(res.status===401){ showLogin(); return; }
-    if(res.status===404){ setConn(false,"无数据"); $("content").innerHTML='<div class="section"><div class="briefcard full"><p>暂无信号数据，请点右上角「刷新」触发一次流水线。</p></div></div>'; return; }
+    if(res.status===404){ setConn(false,"无数据"); var cs2=$("calcSec"); if(cs2) cs2.classList.add("hidden"); $("content").innerHTML='<div class="section"><div class="briefcard full"><p>暂无信号数据，请点右上角「刷新」触发一次流水线。</p></div></div>'; return; }
     if(!res.ok){ setConn(false,"HTTP "+res.status); return; }
     var data=await res.json();
     STATE.data=data; STATE.version=data.version; STATE.authed=true;
