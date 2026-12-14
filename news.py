@@ -224,6 +224,24 @@ NEWS_HTML = r"""<!DOCTYPE html>
   .calcmsg{font-size:12px;color:var(--dim);font-weight:600;margin:11px 0 10px}
   .calcmsg.err{color:#b91c1c}
   .calcfoot{font-size:10.5px;color:var(--dim2);margin-top:9px;font-family:var(--mono);line-height:1.6}
+  /* today verdict */
+  .today{border-radius:14px;padding:14px 16px;border:1px solid var(--line);background:#f9fbff}
+  .today.ok{background:#f2fbf6;border-color:#c8e8d3}
+  .today.no{background:#f7f9fc;border-color:var(--line)}
+  .today .tv{font-size:15.5px;font-weight:800;color:#111827;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .today.no .tv{color:#33404f}
+  .tbadge{font-size:10.5px;font-weight:800;padding:2px 8px;border-radius:6px;border:1px solid;font-family:var(--mono)}
+  .trow{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:9px;margin-top:12px}
+  .tcell{background:#fff;border:1px solid var(--line2);border-radius:10px;padding:9px 11px}
+  .tcell .tk{font-size:10.5px;color:var(--dim2);font-weight:700}
+  .tcell .tval{font-size:19px;font-weight:800;font-family:var(--mono);color:#111827;margin-top:3px;letter-spacing:-.3px}
+  .tcell .tsub{font-size:10.5px;color:var(--dim2);font-family:var(--mono);margin-top:2px}
+  .today .tn{font-size:11.5px;color:var(--dim);margin-top:9px;line-height:1.6}
+  .tmore{font-size:11.5px;color:var(--dim2);margin-top:9px}
+  .tskip{margin-top:10px;font-size:11.5px;color:var(--dim)}
+  .tskip summary{cursor:pointer;color:var(--dim2);font-weight:600;padding:4px 0}
+  .tskip .tline{padding:3px 0 3px 12px;color:var(--dim);line-height:1.6}
+  .tskip .tline b{color:#33404f}
   .calcgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:12px}
   .calccard{background:#f9fbff;border:1px solid var(--line2);border-radius:12px;padding:12px 13px}
   .calccard .ch{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:9px;font-size:14px}
@@ -625,7 +643,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
   }
 
 
-  // ===== 带单仓位计算 =====
+  // ===== 带单仓位计算（每天最多一单）=====
   function calcInputs(){
     var b=parseFloat($("calcBal").value), l=parseFloat($("calcLev").value), p=parseFloat($("calcPct").value);
     return { bal:(isFinite(b)&&b>0)?b:0, lev:(isFinite(l)&&l>0)?l:0, pct:(isFinite(p)&&p>0)?p:0 };
@@ -652,101 +670,84 @@ NEWS_HTML = r"""<!DOCTYPE html>
     if(!STATE.calcBound){ bindCalc(); STATE.calcBound=true; syncLevPick(); }
     recomputeCalc();
   }
-  function calcCard(sym, dir, P, rl, B, L, inp, adx){
+
+  // 单个币种的可执行性判断：只判断「今天能不能做」
+  function calcPlan(sym, dir, P, rl, B, L, inp, adx){
     var d=Math.abs(P-rl.stop_loss); if(!(d>0)) return null;
-    var riskPct=d/P, mMin=B*0.01, mMax=B*0.03, maxLev=5/riskPct, mCap=(0.05*B)/(L*riskPct);
-    var ds=dirStyle(dir), badge='<span class="badge-sm" style="color:'+ds.c+';background:'+ds.bg+';border-color:'+ds.b+'">'+esc(ds.l)+'</span>';
-    var cell=function(k,v,sub,color){ return '<div class="risk"><div class="rk">'+k+'</div>'
-      +'<div class="rv"'+(color?' style="color:'+color+'"':'')+'>'+v+'</div>'
-      +(sub?'<div class="rs">'+sub+'</div>':'')+'</div>'; };
-    // 信号质量门（近 120 天回测：ADX<25 或止损距离<2% 时平均收益为负/接近零）
-    var why=[];
-    if(adx==null || adx<25) why.push("4H ADX "+(adx!=null?adx.toFixed(1):"—")+"（趋势偏弱）");
-    if(riskPct<0.02) why.push("止损距离 "+pctFmt(riskPct)+"（波动偏低，容易震荡）");
-    else if(riskPct>0.04) why.push("止损距离 "+pctFmt(riskPct)+"（波动过大）");
-    if(why.length){
-      return { ok:false, watch:true, why:why, riskPct:riskPct, maxLev:maxLev, html:
-        '<div class="calccard warn">'
-        +'<div class="ch"><b>'+esc(sym)+'</b>'+badge+'<span class="cm" style="color:#ea580c">观望</span></div>'
-        +'<div class="cr3">'
-          +cell("开仓价", fmtPrice(P), "信号价")
-          +cell("止损价", fmtPrice(rl.stop_loss), "距开仓 "+pctFmt(riskPct), "#dc2626")
-          +cell("结论", "观望", "本轮不下单")
-        +'</div>'
-        +'<div class="cwarn">'+why.join("；")+'。这类信号在回测里平均收益接近零，建议等 ADX ≥ 25、止损距离 2%–4% 再进。</div>'
-        +'</div>' };
-    }
-    // 1% 仓位都会超过 5% 亏损上限 → 直接判为不可行，不给出下单金额
-    var lossMin=mMin*L*riskPct;
-    if(lossMin > 0.05*B){
-      return { ok:false, riskPct:riskPct, maxLev:maxLev, html:
-        '<div class="calccard warn">'
-        +'<div class="ch"><b>'+esc(sym)+'</b>'+badge+'<span class="cm" style="color:#dc2626">当前 '+L+'x 不可行</span></div>'
-        +'<div class="cr3">'
-          +cell("开仓价", fmtPrice(P), "信号价")
-          +cell("止损价", fmtPrice(rl.stop_loss), "距开仓 "+pctFmt(riskPct), "#dc2626")
-          +cell("1% 入场亏损", "-"+money(lossMin), "占余额 "+pctFmt(lossMin/B), "#dc2626")
-        +'</div>'
-        +'<div class="cwarn">只投 1%（'+money(mMin)+'）时，止损亏损已达余额的 '+pctFmt(lossMin/B)+'，超过 5% 上限。建议杠杆 ≤ '+Math.floor(maxLev)+'x，或跳过该信号。</div>'
-        +'</div>' };
-    }
-    var m, capped=false;
+    var riskPct=d/P, why=[];
+    if(adx==null || adx<25) why.push((adx!=null?("趋势强度不足（ADX "+adx.toFixed(1)+"）"):"趋势强度不足"));
+    if(riskPct<0.02) why.push("波动偏低（止损距离 "+pctFmt(riskPct)+"），容易震荡");
+    else if(riskPct>0.04) why.push("波动过大（止损距离 "+pctFmt(riskPct)+"）");
+    if(why.length) return { ok:false, why:why };
+
+    var mCap=(0.05*B)/(L*riskPct), m, capped=false;
     if(inp.pct>0){ m=B*inp.pct/100; if(m>mCap){ m=mCap; capped=true; } }
-    else { m=Math.min(mMax,mCap); if(mCap<mMax) capped=true; }
-    var qty=m*L/P, notional=m*L, loss=qty*d, tp1=rl.take_profit_1, tp2=rl.take_profit_2;
-    var p1=(tp1!=null)?qty*Math.abs(tp1-P):null, p2=(tp2!=null)?qty*Math.abs(tp2-P):null;
-    var rr=(tp1!=null)?Math.abs(tp1-P)/d:null;
-    var tag = capped?'<span class="cnote">已按 5% 亏损上限下调</span>':'';
-    return { ok:true, riskPct:riskPct, maxLev:maxLev, html:
-      '<div class="calccard">'
-      +'<div class="ch"><b>'+esc(sym)+'</b>'+badge
-      +'<span class="cm">入场金额 <b>'+money(m)+'</b> · '+(m/B*100).toFixed(2)+'%'+tag+'</span></div>'
-      +'<div class="cr3">'
-        +cell("开仓价", fmtPrice(P), "信号价")
-        +cell("止损金额", "-"+money(loss), "止损价 "+fmtPrice(rl.stop_loss)+" · 亏 "+pctFmt(loss/B), "#dc2626")
-        +cell("开仓数量", qtyFmt(qty), esc(sym.split("/")[0])+" · 名义 "+money(notional))
-      +'</div>'
-      +'<div class="cr3">'
-        +cell("止盈1金额", tp1!=null?("+"+money(p1)):"—", tp1!=null?(fmtPrice(tp1)+" · 赚 "+pctFmt(p1/B)):"", "#15803d")
-        +cell("止盈2金额", tp2!=null?("+"+money(p2)):"—", tp2!=null?(fmtPrice(tp2)+" · 赚 "+pctFmt(p2/B)):"", "#15803d")
-        +cell("盈亏比", (rr!=null?rr.toFixed(2):"—"), "止盈1 / 止损")
-      +'</div>'
-      +'<div class="cf"><span>入场金额 <b>'+money(m)+'</b></span><span>名义仓位 <b>'+money(notional)+'</b></span><span>亏损占余额 <b>'+pctFmt(loss/B)+'</b></span></div>'
-      +'</div>' };
+    else { m=Math.min(B*0.03,mCap); if(mCap<B*0.03) capped=true; }
+    if(m < B*0.01){
+      return { ok:false, why:["当前 "+L+"x 杠杆下，即使只投 1% 也会超过余额 5% 的亏损上限（建议杠杆 ≤ "+Math.floor(5/riskPct)+"x）"] };
+    }
+    var qty=m*L/P, notional=m*L, loss=qty*d;
+    var tp1=rl.take_profit_1, tp2=rl.take_profit_2;
+    return { ok:true, sym:sym, dir:dir, P:P, sl:rl.stop_loss, tp1:tp1, tp2:tp2,
+             m:m, notional:notional, qty:qty, loss:loss,
+             p1:(tp1!=null)?qty*Math.abs(tp1-P):null, p2:(tp2!=null)?qty*Math.abs(tp2-P):null,
+             rr:(tp1!=null)?Math.abs(tp1-P)/d:null, adx:adx, capped:capped, riskPct:riskPct };
   }
+
   function recomputeCalc(){
     var out=$("calcOut"), msg=$("calcMsg"), data=STATE.data; if(!out||!msg) return;
     var inp=calcInputs();
     if(!data||!data.signals){ out.innerHTML=""; return; }
     if(!inp.bal||!inp.lev){
       msg.className="calcmsg";
-      msg.textContent="输入账户余额和杠杆倍数后，这里会按当前信号给出每笔建议仓位、开仓价与止盈止损。";
+      msg.textContent="填入账户余额，选择杠杆后，这里会直接告诉你今天做不做、做哪一单、投多少。";
       out.innerHTML=""; return;
     }
-    var B=inp.bal, L=inp.lev, cards=[], notes=[], watch=[];
+    var B=inp.bal, L=inp.lev, plans=[], skips=[];
     Object.keys(data.signals).sort().forEach(function(sym){
       var sig=data.signals[sym]; if(!sig||sig.error||!isV2Signal(sig)) return;
-      var dir=(sig.direction_4h||{}).direction; if(dir!=="bullish"&&dir!=="bearish") return;
+      var dir=(sig.direction_4h||{}).direction;
+      if(dir!=="bullish"&&dir!=="bearish"){ skips.push({sym:sym, why:["4H 方向不明（震荡），不做"]}); return; }
       var P=getPrice(sig), rl=sig.risk_levels||{}; if(P==null||rl.stop_loss==null) return;
-      var c=calcCard(sym, dir, P, rl, B, L, inp, (sig.direction_4h||{}).adx); if(!c) return;
-      cards.push(c.html);
-      if(!c.ok && c.watch){ watch.push(sym.split("/")[0]+"："+c.why[0]); }
-      else if(!c.ok){ notes.push(sym+" 在 "+L+"x 下超出 5% 亏损上限（建议 ≤ "+Math.floor(c.maxLev)+"x）"); }
+      var pl=calcPlan(sym, dir, P, rl, B, L, inp, (sig.direction_4h||{}).adx); if(!pl) return;
+      if(pl.ok) plans.push(pl); else skips.push({sym:sym, why:pl.why});
     });
-    if(!cards.length){
-      msg.className="calcmsg";
-      var noTrade=(STATE.staleMin>60) ? ("⚠ 信号已过期 "+Math.round(STATE.staleMin/60)+" 小时，先点右上角刷新。 ") : "";
-      msg.textContent=noTrade+"当前没有满足趋势条件的信号（ADX 偏弱 / 均线未排列），今天适合观望、不做单。";
-      out.innerHTML=""; return;
+
+    msg.className="calcmsg";
+    msg.textContent=(STATE.staleMin>150?("⚠ 数据已过期 "+Math.round(STATE.staleMin/60)+" 小时，先刷新再下单。 "):"")
+      +"本金 "+money(B)+" · "+L+"x"+(inp.pct>0?(" · 单笔 "+inp.pct+"%"):" · 单笔 1%–3%");
+
+    var html="";
+    if(plans.length){
+      plans.sort(function(a,b){ return (b.adx||0)-(a.adx||0); });
+      var b=plans[0], ds=dirStyle(b.dir), base=b.sym.split("/")[0];
+      html+='<div class="today ok">'
+        +'<div class="tv">✅ 今天可以做 1 单：<b>'+esc(b.sym)+'</b> <span class="tbadge" style="color:'+ds.c+';background:'+ds.bg+';border-color:'+ds.b+'">'+esc(ds.l)+'</span></div>'
+        +'<div class="trow">'
+          +'<div class="tcell"><div class="tk">投入（保证金）</div><div class="tval">'+money(b.m)+'</div><div class="tsub">名义仓位 '+money(b.notional)+'</div></div>'
+          +'<div class="tcell"><div class="tk">止损亏损</div><div class="tval" style="color:#dc2626">-'+money(b.loss)+'</div><div class="tsub">止损价 '+fmtPrice(b.sl)+'</div></div>'
+          +'<div class="tcell"><div class="tk">止盈1</div><div class="tval" style="color:#15803d">'+(b.p1!=null?("+"+money(b.p1)):"—")+'</div><div class="tsub">'+(b.tp1!=null?fmtPrice(b.tp1):"—")+'</div></div>'
+          +'<div class="tcell"><div class="tk">止盈2</div><div class="tval" style="color:#15803d">'+(b.p2!=null?("+"+money(b.p2)):"—")+'</div><div class="tsub">'+(b.tp2!=null?fmtPrice(b.tp2):"—")+'</div></div>'
+        +'</div>'
+        +'<div class="tn">数量 '+qtyFmt(b.qty)+' '+esc(base)+' · 盈亏比 '+(b.rr!=null?b.rr.toFixed(2):"—")+' · 亏损占余额 '+pctFmt(b.loss/B)+((b.capped)?' · 已按 5% 上限下调':'')+'</div>'
+        +'<div class="tn">挂好止损和止盈就不用盯盘；今天做完这一单就收手。</div>'
+        +'</div>';
+      if(plans.length>1){
+        html+='<div class="tmore">另有 '+(plans.length-1)+' 个同样合格的信号（'+plans.slice(1).map(function(x){return esc(x.sym.split("/")[0]);}).join("、")+'），备用即可，不必都做。</div>';
+      }
+    }else{
+      html+='<div class="today no">'
+        +'<div class="tv">⛔ 今天不做</div>'
+        +'<div class="tn">'+(STATE.staleMin>150?("⚠ 数据已过期 "+Math.round(STATE.staleMin/60)+" 小时，先点右上角刷新。 "):"")+'当前没有适合下单的信号，空仓也是正常操作。</div>'
+        +'<div class="tn">明天或下次刷新再看，不用勉强。</div>'
+        +'</div>';
     }
-    var parts=[];
-    if(STATE.staleMin>60) parts.push("⚠ 信号已过期 "+Math.round(STATE.staleMin/60)+" 小时，先点右上角刷新再下单");
-    parts.push("本金 "+money(B)+" · "+L+"x · 单笔入场 "+(inp.pct>0?(inp.pct+"%"):"1%–3%")+"，止损亏损 ≤ 余额 5%（"+money(0.05*B)+"）");
-    if(watch.length) parts.push("观望："+watch.join("；"));
-    if(notes.length) parts.push("超限："+notes.join("；"));
-    msg.className = (notes.length||watch.length) ? "calcmsg err" : "calcmsg";
-    msg.textContent = parts.join(" ｜ ");
-    out.innerHTML='<div class="calcgrid">'+cards.join("")+'</div>';
+    if(skips.length){
+      html+='<details class="tskip"><summary>其余 '+(skips.length)+' 个币种为什么不推荐</summary>'
+        + skips.map(function(sk){ return '<div class="tline"><b>'+esc(sk.sym)+'</b>：'+sk.why.join("；")+'</div>'; }).join("")
+        +'</details>';
+    }
+    out.innerHTML=html;
   }
 
   function renderAll(data){
@@ -761,7 +762,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
     renderCalc(data);
     var ageMin=(Date.now()-Date.parse(data.generated_at))/60000; STATE.staleMin=ageMin;
     var gp=$("genPill"); gp.classList.remove("hidden");
-    if(ageMin>60){ gp.className="pill err"; gp.textContent="⚠ 数据 "+Math.round(ageMin/60)+" 小时前"; }
+    if(ageMin>150){ gp.className="pill err"; gp.textContent="⚠ 数据 "+Math.round(ageMin/60)+" 小时前"; }
     else { gp.className="pill"; gp.textContent="生成 "+timeAgo(data.generated_at); }
     var conn=$("conn"); conn.className="pill ok"; conn.textContent="● 已连接";
     bindMP();
