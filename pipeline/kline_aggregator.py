@@ -59,6 +59,7 @@ class KlineAggregator:
             SUM(volume) as volume
         FROM hourly_agg
         GROUP BY symbol, hour_time
+        HAVING COUNT(*) = 2
         ORDER BY hour_time ASC
         """
 
@@ -77,16 +78,19 @@ class KlineAggregator:
         df = pd.DataFrame(klines_1h)
         df["timestamp"] = pd.to_datetime(df["open_time"], unit="ms")
         df.set_index("timestamp", inplace=True)
+        df["bars"] = 1
 
-        # 重采样为 4H
+        # 重采样为 4H（只保留 4 根 1H 齐全的完整桶）
         agg_dict = {
             "open": "first",
             "high": "max",
             "low": "min",
             "close": "last",
             "volume": "sum",
+            "bars": "sum",
         }
         df_4h = df.resample("4h", label="left", closed="left").agg(agg_dict)
+        df_4h = df_4h[df_4h["bars"] == 4].drop(columns=["bars"])
         df_4h = df_4h.dropna()
 
         result = df_4h.reset_index().to_dict("records")

@@ -26,13 +26,16 @@ def calculate_ema(series: pd.Series, period: int) -> pd.Series:
 
 
 def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
-    """计算 RSI"""
+    """RSI（Wilder 平滑，等价于经典 RSI）"""
     delta = close.diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-    rs = gain / loss
-    rsi = 100 - (100 / (1 + rs))
-    return rsi
+    gain = delta.clip(lower=0)
+    loss = (-delta).clip(lower=0)
+    avg_gain = gain.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+    avg_loss = loss.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+    rs = avg_gain / avg_loss
+    rsi = 100 - 100 / (1 + rs)
+    rsi = rsi.where(avg_loss != 0, 100.0)
+    return rsi.where(~((avg_loss == 0) & (avg_gain == 0)), 50.0)
 
 
 def calculate_macd(close: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> Tuple[pd.Series, pd.Series, pd.Series]:
@@ -55,34 +58,41 @@ def calculate_bollinger_bands(close: pd.Series, period: int = 20, std_dev: float
 
 
 def calculate_atr(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
-    """计算 ATR"""
+    """ATR（Wilder 平滑）"""
     high_low = high - low
-    high_close = np.abs(high - close.shift())
-    low_close = np.abs(low - close.shift())
+    high_close = (high - close.shift()).abs()
+    low_close = (low - close.shift()).abs()
     ranges = pd.concat([high_low, high_close, low_close], axis=1)
     true_range = ranges.max(axis=1)
-    atr = true_range.rolling(window=period).mean()
-    return atr
+    return true_range.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
 
 
 def calculate_adx(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
-    """计算 ADX（趋势强度）"""
-    plus_dm = high.diff()
-    minus_dm = -low.diff()
+    """
+    ADX（标准 Wilder 口径）
+    - +DM / -DM 互斥：只有较大的一方保留，另一侧清零
+    - TR、DM、DX 均使用 Wilder 平滑（RMA）
+    """
+    up_move = high.diff()
+    down_move = -low.diff()
 
-    plus_dm[plus_dm < 0] = 0
-    minus_dm[minus_dm < 0] = 0
+    plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=high.index)
+    minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=high.index)
 
-    tr = calculate_atr(high, low, close, 1)
-    atr = tr.rolling(window=period).mean()
+    high_low = high - low
+    high_close = (high - close.shift()).abs()
+    low_close = (low - close.shift()).abs()
+    true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
 
-    plus_di = 100 * (plus_dm.rolling(window=period).mean() / atr)
-    minus_di = 100 * (minus_dm.rolling(window=period).mean() / atr)
+    atr = true_range.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+    atr = atr.replace(0, np.nan)
 
-    dx = 100 * np.abs(plus_di - minus_di) / (plus_di + minus_di)
-    adx = dx.rolling(window=period).mean()
+    plus_di = 100 * plus_dm.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean() / atr
+    minus_di = 100 * minus_dm.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean() / atr
 
-    return adx
+    di_sum = plus_di + minus_di
+    dx = 100 * (plus_di - minus_di).abs() / di_sum.replace(0, np.nan)
+    return dx.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
 
 
 def analyze_4h_trend(ohlcv: List[List]) -> Dict[str, Any]:

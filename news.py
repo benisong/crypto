@@ -348,7 +348,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
 <script>
 (function(){
   "use strict";
-  var STATE = { data:null, version:0, authed:false, polling:false, timer:null, mpSymbol:null, mpPeriod:"4h", calcBound:false };
+  var STATE = { data:null, version:0, authed:false, polling:false, timer:null, mpSymbol:null, mpPeriod:"4h", calcBound:false, staleMin:0 };
 
   function $(id){ return document.getElementById(id); }
   function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g,function(c){
@@ -733,8 +733,14 @@ NEWS_HTML = r"""<!DOCTYPE html>
       if(!c.ok && c.watch){ watch.push(sym.split("/")[0]+"："+c.why[0]); }
       else if(!c.ok){ notes.push(sym+" 在 "+L+"x 下超出 5% 亏损上限（建议 ≤ "+Math.floor(c.maxLev)+"x）"); }
     });
-    if(!cards.length){ msg.className="calcmsg"; msg.textContent="当前信号里没有明确的多/空方向，暂不需要计算仓位。"; out.innerHTML=""; return; }
+    if(!cards.length){
+      msg.className="calcmsg";
+      var noTrade=(STATE.staleMin>60) ? ("⚠ 信号已过期 "+Math.round(STATE.staleMin/60)+" 小时，先点右上角刷新。 ") : "";
+      msg.textContent=noTrade+"当前没有满足趋势条件的信号（ADX 偏弱 / 均线未排列），今天适合观望、不做单。";
+      out.innerHTML=""; return;
+    }
     var parts=[];
+    if(STATE.staleMin>60) parts.push("⚠ 信号已过期 "+Math.round(STATE.staleMin/60)+" 小时，先点右上角刷新再下单");
     parts.push("本金 "+money(B)+" · "+L+"x · 单笔入场 "+(inp.pct>0?(inp.pct+"%"):"1%–3%")+"，止损亏损 ≤ 余额 5%（"+money(0.05*B)+"）");
     if(watch.length) parts.push("观望："+watch.join("；"));
     if(notes.length) parts.push("超限："+notes.join("；"));
@@ -753,7 +759,10 @@ NEWS_HTML = r"""<!DOCTYPE html>
       + renderFng(data.fear_greed);
     $("content").innerHTML=html;
     renderCalc(data);
-    $("genPill").classList.remove("hidden"); $("genPill").textContent="生成 "+timeAgo(data.generated_at);
+    var ageMin=(Date.now()-Date.parse(data.generated_at))/60000; STATE.staleMin=ageMin;
+    var gp=$("genPill"); gp.classList.remove("hidden");
+    if(ageMin>60){ gp.className="pill err"; gp.textContent="⚠ 数据 "+Math.round(ageMin/60)+" 小时前"; }
+    else { gp.className="pill"; gp.textContent="生成 "+timeAgo(data.generated_at); }
     var conn=$("conn"); conn.className="pill ok"; conn.textContent="● 已连接";
     bindMP();
     loadMP();

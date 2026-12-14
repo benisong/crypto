@@ -6,6 +6,7 @@ import pandas as pd
 import logging
 
 from pipeline.math_engine import (
+    _round_price,
     calculate_ema,
     calculate_rsi,
     calculate_macd,
@@ -262,8 +263,8 @@ class Strategy4H1H:
             "wait_for_pullback": wait_for_pullback,
             "consolidation_breakout": consolidation_breakout,
             "risk_levels": {
-                "stop_loss": round(sl, 2) if sl else None,
-                "take_profit_1": round(tp1, 2) if tp1 else None,
-                "take_profit_2": round(tp2, 2) if tp2 else None,
+                "stop_loss": _round_price(sl) if sl else None,
+                "take_profit_1": _round_price(tp1) if tp1 else None,
+                "take_profit_2": _round_price(tp2) if tp2 else None,
             },
         }

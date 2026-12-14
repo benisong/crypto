@@ -6,14 +6,16 @@ APScheduler 定时任务：
 """
 import asyncio
 import logging
+import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from database import DatabaseManager
-from pipeline.runner import execute_pipeline, try_start, DB_PATH
+from pipeline.runner import execute_pipeline, try_start, DB_PATH, LATEST_SIGNAL_FILE
 from pipeline.ai_cache_manager import AICacheManager
 from storage import get_config_value
 
@@ -121,6 +123,24 @@ def _scheduled_morning_report():
     threading.Thread(target=_worker, daemon=True).start()
 
 
+
+def _startup_catch_up():
+    """进程启动后补跑一次：避免重启后页面长时间展示旧数据"""
+    try:
+        if "pytest" in sys.modules:
+            return
+        age_min = 1e9
+        if LATEST_SIGNAL_FILE.exists():
+            age_min = (time.time() - LATEST_SIGNAL_FILE.stat().st_mtime) / 60.0
+        if age_min < 30:
+            logger.info(f"[启动补跑] 最新信号 {age_min:.0f} 分钟前，跳过")
+            return
+        logger.info(f"[启动补跑] 最新信号 {age_min:.0f} 分钟前，执行一次流水线")
+        _scheduled_30m_collection()
+    except Exception as e:
+        logger.error(f"[启动补跑] 失败: {e}")
+
+
 def start_scheduler() -> BackgroundScheduler:
     global _scheduler
     if _scheduler is not None:
@@ -129,6 +149,16 @@ def start_scheduler() -> BackgroundScheduler:
     _scheduler = BackgroundScheduler(timezone="UTC")
 
     # 任务 1：每 2 小时采集 30m K线
+    _scheduler.add_job(
+        _startup_catch_up,
+        # 延迟 15 秒，确保 DB 与网络就绪
+        'date',
+        run_date=datetime.now(timezone.utc) + timedelta(seconds=15),
+        id="startup_catch_up",
+        replace_existing=True,
+        max_instances=1,
+    )
+
     _scheduler.add_job(
         _scheduled_30m_collection,
         CronTrigger(minute=1, hour="*/2"),
