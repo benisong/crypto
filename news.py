@@ -324,7 +324,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
       </div>
       <div id="calcMsg" class="calcmsg"></div>
       <div id="calcOut"></div>
-      <div class="calcfoot">止盈止损取当前信号价位；金额按止损/止盈价成交估算，不含手续费、资金费与滑点。每天做 1–2 单时，优先止损距离小、盈亏比高的币种。杠杆越高，允许的入场金额越小（受 5% 亏损上限约束）。</div>
+      <div class="calcfoot">可执行条件：4H ADX ≥ 25 且止损距离 2%–4%（近 120 天回测里该区间平均 +0.17R，其余区间接近零或为负）。止盈止损取信号价位，金额不含手续费与滑点；杠杆越高允许的入场金额越小（受 5% 亏损上限约束）。</div>
     </div>
   </section>
 
@@ -652,13 +652,30 @@ NEWS_HTML = r"""<!DOCTYPE html>
     if(!STATE.calcBound){ bindCalc(); STATE.calcBound=true; syncLevPick(); }
     recomputeCalc();
   }
-  function calcCard(sym, dir, P, rl, B, L, inp){
+  function calcCard(sym, dir, P, rl, B, L, inp, adx){
     var d=Math.abs(P-rl.stop_loss); if(!(d>0)) return null;
     var riskPct=d/P, mMin=B*0.01, mMax=B*0.03, maxLev=5/riskPct, mCap=(0.05*B)/(L*riskPct);
     var ds=dirStyle(dir), badge='<span class="badge-sm" style="color:'+ds.c+';background:'+ds.bg+';border-color:'+ds.b+'">'+esc(ds.l)+'</span>';
     var cell=function(k,v,sub,color){ return '<div class="risk"><div class="rk">'+k+'</div>'
       +'<div class="rv"'+(color?' style="color:'+color+'"':'')+'>'+v+'</div>'
       +(sub?'<div class="rs">'+sub+'</div>':'')+'</div>'; };
+    // 信号质量门（近 120 天回测：ADX<25 或止损距离<2% 时平均收益为负/接近零）
+    var why=[];
+    if(adx==null || adx<25) why.push("4H ADX "+(adx!=null?adx.toFixed(1):"—")+"（趋势偏弱）");
+    if(riskPct<0.02) why.push("止损距离 "+pctFmt(riskPct)+"（波动偏低，容易震荡）");
+    else if(riskPct>0.04) why.push("止损距离 "+pctFmt(riskPct)+"（波动过大）");
+    if(why.length){
+      return { ok:false, watch:true, why:why, riskPct:riskPct, maxLev:maxLev, html:
+        '<div class="calccard warn">'
+        +'<div class="ch"><b>'+esc(sym)+'</b>'+badge+'<span class="cm" style="color:#ea580c">观望</span></div>'
+        +'<div class="cr3">'
+          +cell("开仓价", fmtPrice(P), "信号价")
+          +cell("止损价", fmtPrice(rl.stop_loss), "距开仓 "+pctFmt(riskPct), "#dc2626")
+          +cell("结论", "观望", "本轮不下单")
+        +'</div>'
+        +'<div class="cwarn">'+why.join("；")+'。这类信号在回测里平均收益接近零，建议等 ADX ≥ 25、止损距离 2%–4% 再进。</div>'
+        +'</div>' };
+    }
     // 1% 仓位都会超过 5% 亏损上限 → 直接判为不可行，不给出下单金额
     var lossMin=mMin*L*riskPct;
     if(lossMin > 0.05*B){
@@ -706,19 +723,23 @@ NEWS_HTML = r"""<!DOCTYPE html>
       msg.textContent="输入账户余额和杠杆倍数后，这里会按当前信号给出每笔建议仓位、开仓价与止盈止损。";
       out.innerHTML=""; return;
     }
-    var B=inp.bal, L=inp.lev, cards=[], notes=[];
+    var B=inp.bal, L=inp.lev, cards=[], notes=[], watch=[];
     Object.keys(data.signals).sort().forEach(function(sym){
       var sig=data.signals[sym]; if(!sig||sig.error||!isV2Signal(sig)) return;
       var dir=(sig.direction_4h||{}).direction; if(dir!=="bullish"&&dir!=="bearish") return;
       var P=getPrice(sig), rl=sig.risk_levels||{}; if(P==null||rl.stop_loss==null) return;
-      var c=calcCard(sym, dir, P, rl, B, L, inp); if(!c) return;
+      var c=calcCard(sym, dir, P, rl, B, L, inp, (sig.direction_4h||{}).adx); if(!c) return;
       cards.push(c.html);
-      if(!c.ok){ notes.push(sym+" 在 "+L+"x 下超出 5% 亏损上限（建议 ≤ "+Math.floor(c.maxLev)+"x）"); }
+      if(!c.ok && c.watch){ watch.push(sym.split("/")[0]+"："+c.why[0]); }
+      else if(!c.ok){ notes.push(sym+" 在 "+L+"x 下超出 5% 亏损上限（建议 ≤ "+Math.floor(c.maxLev)+"x）"); }
     });
     if(!cards.length){ msg.className="calcmsg"; msg.textContent="当前信号里没有明确的多/空方向，暂不需要计算仓位。"; out.innerHTML=""; return; }
-    msg.className = notes.length ? "calcmsg err" : "calcmsg";
-    msg.textContent = notes.length ? notes.join("；") :
-      ("本金 "+money(B)+" · "+L+"x · 单笔入场金额按 "+(inp.pct>0?(inp.pct+"%"):"1%–3%")+" 计，止损亏损不超过余额的 5%（"+money(0.05*B)+"）");
+    var parts=[];
+    parts.push("本金 "+money(B)+" · "+L+"x · 单笔入场 "+(inp.pct>0?(inp.pct+"%"):"1%–3%")+"，止损亏损 ≤ 余额 5%（"+money(0.05*B)+"）");
+    if(watch.length) parts.push("观望："+watch.join("；"));
+    if(notes.length) parts.push("超限："+notes.join("；"));
+    msg.className = (notes.length||watch.length) ? "calcmsg err" : "calcmsg";
+    msg.textContent = parts.join(" ｜ ");
     out.innerHTML='<div class="calcgrid">'+cards.join("")+'</div>';
   }
 
