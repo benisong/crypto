@@ -4,6 +4,8 @@
 import json
 from typing import Dict, Any, List
 
+import httpx
+
 from netutil import make_async_client
 from storage import get_config_value
 
@@ -31,9 +33,41 @@ SYSTEM_PROMPT = """你是一名资深加密货币量化分析师，具有丰富�
 """
 
 
+def _strip_code_fence(text: str) -> str:
+    """去掉模型输出外层的 markdown 代码围栏"""
+    text = text.strip()
+    if text.startswith("```"):
+        first_nl = text.find("\n")
+        text = text[first_nl + 1:] if first_nl != -1 else text[3:]
+    if text.endswith("```"):
+        text = text[:-3]
+    return text.strip()
+
+
+def _extract_json(text: str) -> Dict[str, Any]:
+    """
+    解析模型返回的 JSON，容忍代码围栏和 JSON 前后的说明文字。
+    解析失败时抛 json.JSONDecodeError。
+    """
+    text = _strip_code_fence(text)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        # 模型可能在 JSON 前后附带说明文字，截取最外层对象再解析
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end <= start:
+            raise
+        return json.loads(text[start:end + 1])
+
+
 async def call_llm(messages: List[Dict[str, str]]) -> str:
     """
-    调用 OpenAI 兼容接口
+    调用 OpenAI 兼容接口（流式读取）
+
+    推理模型（如 deepseek-v4.1-flash）生成 2000 token 时实际耗时可能超过 1 分钟，
+    非流式请求在服务端生成完毕前不会发出任何字节，45s 读超时必然误杀。
+    改为流式后，只要 token 持续到达就不会触发读超时。
     """
     llm_base_url = get_config_value("llm_base_url", "https://api.deepseek.com/v1")
     llm_api_key = get_config_value("llm_api_key", "")
@@ -48,7 +82,9 @@ async def call_llm(messages: List[Dict[str, str]]) -> str:
         "model": llm_model,
         "messages": messages,
         "temperature": 0.3,
-        "max_tokens": 2000
+        # 推理模型的 reasoning_tokens 也计入 max_tokens，2000 容易把 JSON 输出截断
+        "max_tokens": 4096,
+        "stream": True,
     }
 
     headers = {
@@ -56,18 +92,54 @@ async def call_llm(messages: List[Dict[str, str]]) -> str:
         "Content-Type": "application/json"
     }
 
+    # 连接/写入用短超时；read 是「两个数据块之间」的间隔，不是总耗时
+    timeout = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
+
     last_err = None
     for attempt in range(2):
         try:
-            async with make_async_client(timeout=45) as client:
-                response = await client.post(url, json=payload, headers=headers)
-                response.raise_for_status()
+            async with make_async_client(timeout=timeout) as client:
+                async with client.stream("POST", url, json=payload, headers=headers) as response:
+                    response.raise_for_status()
+                    content_type = response.headers.get("content-type", "")
 
-                result = response.json()
-                content = result["choices"][0]["message"].get("content")
-                if not content:
-                    raise ValueError("LLM 返回空内容（可能被截断或触发推理模式）")
-                return content
+                    if "text/event-stream" not in content_type:
+                        # 上游忽略了 stream 参数，按普通 JSON 响应兜底处理
+                        result = json.loads((await response.aread()).decode("utf-8"))
+                        content = (result["choices"][0]["message"].get("content") or "").strip()
+                    else:
+                        parts: List[str] = []
+                        finish_reason = None
+                        async for line in response.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if not data or data == "[DONE]":
+                                continue
+                            try:
+                                chunk = json.loads(data)
+                            except json.JSONDecodeError:
+                                continue
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
+                            if choices[0].get("finish_reason"):
+                                finish_reason = choices[0]["finish_reason"]
+                            delta = choices[0].get("delta") or {}
+                            piece = delta.get("content")
+                            if piece:
+                                parts.append(piece)
+                        content = "".join(parts).strip()
+                        if finish_reason == "length" and content:
+                            # 输出被截断，但如果恰好是完整 JSON（或可容错提取），仍然可用
+                            try:
+                                _extract_json(content)
+                            except Exception:
+                                raise ValueError(f"LLM 输出被截断（finish_reason=length，已输出 {len(content)} 字符）")
+
+                    if not content:
+                        raise ValueError("LLM 返回空内容（可能被截断或触发推理模式）")
+                    return content
         except Exception as e:
             last_err = e
             if attempt == 0:
@@ -238,18 +310,8 @@ async def generate_briefing(
     try:
         response = await call_llm(messages)
 
-        # 尝试解析 JSON
-        # 移除可能的 markdown 代码块标记
-        response = response.strip()
-        if response.startswith("```json"):
-            response = response[7:]
-        if response.startswith("```"):
-            response = response[3:]
-        if response.endswith("```"):
-            response = response[:-3]
-        response = response.strip()
-
-        briefing = json.loads(response)
+        # 解析 JSON（容忍代码围栏和前后说明文字）
+        briefing = _extract_json(response)
         briefing["enabled"] = True
 
         return briefing

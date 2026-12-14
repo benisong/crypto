@@ -577,7 +577,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
       ks.forEach(function(k){ var a=data.ai_analyses[k]||{}; if(a.error){errs.push(k+": "+a.error);return;}
         if(!macro){ macro={macro_and_fed:a.macro_and_fed,wall_street_flow:a.wall_street_flow,crypto_giants:a.crypto_giants,market_sentiment_label:a.market_sentiment_label,enabled:a.enabled}; }
         if(a.from_cache) fromCache=true; if(a.market_sentiment_label&&!sent) sent=a.market_sentiment_label;
-        if(a.coins){ Object.keys(a.coins).forEach(function(c){ coins[c]=a.coins[c]; }); }
+        if(a.coins){ Object.keys(a.coins).forEach(function(c){ if(!(c in coins)) coins[c]=a.coins[c]; }); }
       });
       if(!macro) return { enabled:true, error: errs.join("; "), coins:{}, from_cache:fromCache };
       macro.coins=coins; macro.from_cache=fromCache; macro.error= errs.length? errs.join("; "):null; macro.market_sentiment_label=macro.market_sentiment_label||sent;

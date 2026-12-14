@@ -19,7 +19,7 @@ def proxy_url() -> str | None:
     )
 
 
-def make_async_client(timeout: float = 15.0, **kwargs) -> httpx.AsyncClient:
+def make_async_client(timeout: float | httpx.Timeout = 15.0, **kwargs) -> httpx.AsyncClient:
     """
     构造带代理的 AsyncClient。
 

@@ -39,22 +39,36 @@ class AICacheManager:
         """
         获取或生成 AI 分析（带缓存）
         """
-        # 生成缓存键（基于当前小时）
+        # 生成缓存键：按「自然日 + 当前小时」稳定，同一小时内重复刷新直接命中
         now = datetime.now(timezone.utc)
-        start_time = int((now - timedelta(days=1)).timestamp() * 1000)
-        end_time = int(now.timestamp() * 1000)
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        start_time = int(day_start.timestamp() * 1000)
+        end_time = int((day_start + timedelta(days=1)).timestamp() * 1000 - 1)
         cache_key = self._generate_cache_key(symbol, period, start_time, end_time)
 
         # 尝试从缓存获取
         cached = self.db.get_ai_cache(cache_key)
         if cached:
-            logger.info(f"[AI 缓存] 命中: {cache_key}")
-            cached["from_cache"] = True
-            return cached
+            # 历史版本会把失败结果也写入缓存，遇到错误缓存按未命中处理
+            if cached.get("error"):
+                logger.info(f"[AI 缓存] 忽略历史错误缓存: {cache_key}")
+            else:
+                logger.info(f"[AI 缓存] 命中: {cache_key}")
+                cached["from_cache"] = True
+                return cached
 
         # 缓存未命中，生成新分析
         logger.info(f"[AI 缓存] 未命中，调用 AI: {cache_key}")
         analysis = await generate_briefing(intelligence, fear_greed, {symbol: signal})
+
+        # 上游失败不写缓存，避免这一小时内所有刷新都拿到错误结果
+        if analysis.get("error"):
+            analysis["from_cache"] = False
+            return analysis
+
+        # 每个币种的缓存只保留自己的点评，避免前端合并多币种时互相覆盖
+        coins = analysis.get("coins") or {}
+        analysis["coins"] = {symbol: coins[symbol]} if symbol in coins else {}
 
         # 存入缓存
         date_hash = hashlib.md5(f"{start_time}_{end_time}".encode()).hexdigest()[:8]
