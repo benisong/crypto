@@ -186,6 +186,9 @@ class Strategy4H1H:
                 float(latest["bb_pct_b"]) if not pd.isna(latest["bb_pct_b"]) else None
             ),
             "bb_position": bb_position,
+            # 布林带上下轨：供实时参照价计算当前 %B 区间使用
+            "bb_upper": float(upper.iloc[-1]) if not pd.isna(upper.iloc[-1]) else None,
+            "bb_lower": float(lower.iloc[-1]) if not pd.isna(lower.iloc[-1]) else None,
             "ema21": float(latest["ema21"]) if not pd.isna(latest["ema21"]) else None,
             "close": float(latest["close"]),
             "consolidation": consolidation,

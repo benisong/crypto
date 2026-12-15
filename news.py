@@ -317,6 +317,10 @@ NEWS_HTML = r"""<!DOCTYPE html>
     <button id="applyBtn">加载新数据</button>
   </div>
 
+  <div id="staleBanner" class="banner hidden" style="background:#fff7ed;border-color:#fed7aa;color:#9a3412">
+    <span id="staleText">⚠ 当前非最新数据，仅供参考</span>
+  </div>
+
 
   <section id="calcSec" class="calcsec hidden">
     <div class="calc">
@@ -409,7 +413,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
   }
 
   function isV2Signal(sig){ return sig && (sig.direction_4h || sig.timing_1h); }
-  function getPrice(sig){ if(!sig) return null; if(sig.timing_1h && sig.timing_1h.close!=null) return sig.timing_1h.close; if(sig.current_price!=null) return sig.current_price; return null; }
+  function getPrice(sig){ if(!sig) return null; if(sig.realtime && sig.realtime.price!=null) return sig.realtime.price; if(sig.timing_1h && sig.timing_1h.close!=null) return sig.timing_1h.close; if(sig.current_price!=null) return sig.current_price; return null; }
 
   function sparkline(chart){
     if(!chart||!chart.length) return '<div class="empty">无 K 线数据</div>';
@@ -451,9 +455,10 @@ NEWS_HTML = r"""<!DOCTYPE html>
   function kvRow(k,v){ return '<div class="kv"><span class="k">'+k+'</span><span>'+v+'</span></div>'; }
 
   function renderV2Card(sym, sig){
-    var d4=sig.direction_4h||{}, t1=sig.timing_1h||{}, rl=sig.risk_levels||{}, cons=t1.consolidation||{};
+    var d4=sig.direction_4h||{}, t1=sig.timing_1h||{}, rl=sig.risk_levels||{}, cons=t1.consolidation||{}, rt=sig.realtime||{};
     var ds=dirStyle(d4.direction), price=getPrice(sig);
     var rr=null; if(rl.stop_loss!=null&&rl.take_profit_1!=null&&price!=null){ var denom=Math.abs(price-rl.stop_loss); rr=denom? (Math.abs(rl.take_profit_1-price)/denom):null; }
+    var rtTag = (rt.price!=null) ? '<span style="margin-left:6px;font-size:10px;color:#16a34a;font-weight:700">实时 '+(rt.ts?esc(String(rt.ts).slice(11,16)):'')+' · 30m '+esc(rt.kline_range||'')+'</span>' : '';
     var tags='';
     if(cons.is_consolidating) tags+='<span class="tagg" style="color:#2563eb;background:#e9f0ff">整理中 MA'+fmtN(cons.ma_range_pct,2)+'%</span>';
     if(sig.wait_for_pullback) tags+='<span class="tagg" style="color:#ea580c;background:#fdf0e6">等待回踩</span>';
@@ -461,13 +466,13 @@ NEWS_HTML = r"""<!DOCTYPE html>
     var rsiCol = t1.rsi==null?"#33404f":(t1.rsi>70?"#dc2626":(t1.rsi<30?"#16a34a":"#33404f"));
     return '<div class="sigcard" style="--accent:'+ds.c+'">'
       +'<div class="sighead"><div class="sym">'+esc(sym)+'<span class="src">4H+1H</span></div>'
-        +'<span class="badge" style="color:'+ds.c+';background:'+ds.bg+';border-color:'+ds.b+'">'+esc(ds.l)+'</span></div>'
-      +'<div class="statusrow"><span class="price">'+fmtPrice(price)+'</span>'
+        +'<span class="badge" style="color:'+ds.c+';background:'+ds.bg+';border-color:'+ds.b+'" title="4H 趋势仅基于 30m 聚合收盘数据">'+esc(ds.l)+'</span></div>'
+      +'<div class="statusrow"><span class="price">'+fmtPrice(price)+'</span>'+rtTag
         +'<span style="margin-left:auto;font-size:12px;color:#64748b;font-weight:700">趋势强度 '+esc(d4.trend_strength||"—")+'</span></div>'
       +'<div class="twocol">'
-        +'<div class="mini"><div class="mh">4H 方向</div>'
+        +'<div class="mini"><div class="mh">4H 方向 <span style="font-weight:400;color:#93a0b4;font-size:9px">30m聚合</span></div>'
           +kvRow("EMA21", fmtN(d4.ema21,2))+kvRow("EMA55", fmtN(d4.ema55,2))+kvRow("EMA144", fmtN(d4.ema144,2))+kvRow("ADX", fmtN(d4.adx,1))+'</div>'
-        +'<div class="mini"><div class="mh">1H 时机</div>'
+        +'<div class="mini"><div class="mh">1H 时机 <span style="font-weight:400;color:#93a0b4;font-size:9px">实时参照</span></div>'
           +kvRow("RSI", '<span style="color:'+rsiCol+'">'+fmtN(t1.rsi,1)+'</span> '+esc(t1.rsi_signal||''))
           +kvRow("MACD柱", fmtN(t1.macd_hist,4))
           +kvRow("布林%B", fmtN(t1.bb_pct_b,2)+' <span style="color:#93a0b4">'+esc(t1.bb_position||'')+'</span>')
@@ -507,7 +512,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
   function renderSignals(signals){
     var syms=Object.keys(signals||{}); if(!syms.length) return '';
     var cards=syms.map(function(sym){ var s=signals[sym]||{};
-      if(s.error) return '<div class="sigcard"><div class="sighead"><div class="sym">'+esc(sym)+'</div><div class="score" style="color:#dc2626">!</div></div><div class="errbox">数据异常：'+esc(s.error)+'</div></div>';
+      if(s.error) return '<div class="sigcard"><div class="sighead"><div class="sym">'+esc(sym)+'</div><div class="score" style="color:#dc2626">!</div></div><div class="errbox">'+(s.status==="no_realtime"?"⚠ 实时价拉取失败，暂不给出策略（非最新数据，仅供参考）":"数据异常："+esc(s.error))+'</div></div>';
       return isV2Signal(s)?renderV2Card(sym,s):renderLegacyCard(sym,s);
     }).join('');
     return '<div class="section"><div class="sec-title">📈 量化信号<span class="cnt">'+syms.length+' 个币种</span><span class="line"></span></div><div class="sgrid">'+cards+'</div></div>';
@@ -557,7 +562,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
       +'<text x="'+(pad+2)+'" y="'+(Y(lo)+13).toFixed(1)+'" font-size="13" fill="#93a0b4" font-family="monospace">'+lo.toFixed(1)+'</text>';
     svg+='</svg>';
     box.innerHTML=svg;
-    if(ind) ind.innerHTML = '现价 <b>'+fmtPrice(inds.current_price)+'</b>'
+    if(ind) ind.innerHTML = '最新收盘 <b>'+fmtPrice(inds.current_price)+'</b>'
       +'<span>MA5 <b>'+fmtPrice(inds.ma5)+'</b></span><span>MA10 <b>'+fmtPrice(inds.ma10)+'</b></span><span>MA20 <b>'+fmtPrice(inds.ma20)+'</b></span>'
       +'<span>支撑 <b style="color:#16a34a">'+fmtPrice(inds.support)+'</b></span><span>阻力 <b style="color:#dc2626">'+fmtPrice(inds.resistance)+'</b></span>';
   }
@@ -698,6 +703,12 @@ NEWS_HTML = r"""<!DOCTYPE html>
     var out=$("calcOut"), msg=$("calcMsg"), data=STATE.data; if(!out||!msg) return;
     var inp=calcInputs();
     if(!data||!data.signals){ out.innerHTML=""; return; }
+    var rs=data.realtime_status||{}, failed=rs.failed||[], allSyms=Object.keys(data.signals);
+    if(failed.length && allSyms.length && allSyms.every(function(s){return failed.indexOf(s)>=0;})){
+      msg.className="calcmsg";
+      msg.textContent="⚠ 当前非最新数据（实时价拉取失败），暂不给出策略，仅供参考。";
+      out.innerHTML=""; return;
+    }
     if(!inp.bal||!inp.lev){
       msg.className="calcmsg";
       msg.textContent="填入账户余额，选择杠杆后，这里会直接告诉你今天做不做、做哪一单、投多少。";
@@ -705,7 +716,9 @@ NEWS_HTML = r"""<!DOCTYPE html>
     }
     var B=inp.bal, L=inp.lev, plans=[], skips=[];
     Object.keys(data.signals).sort().forEach(function(sym){
-      var sig=data.signals[sym]; if(!sig||sig.error||!isV2Signal(sig)) return;
+      var sig=data.signals[sym]; if(!sig) return;
+      if(sig.error){ skips.push({sym:sym, why:[sig.status==="no_realtime"?"实时价拉取失败，暂不给出策略（非最新数据）":String(sig.error)]}); return; }
+      if(!isV2Signal(sig)) return;
       var dir=(sig.direction_4h||{}).direction;
       if(dir!=="bullish"&&dir!=="bearish"){ skips.push({sym:sym, why:["4H 方向不明（震荡），不做"]}); return; }
       var P=getPrice(sig), rl=sig.risk_levels||{}; if(P==null||rl.stop_loss==null) return;
@@ -751,6 +764,12 @@ NEWS_HTML = r"""<!DOCTYPE html>
   }
 
   function renderAll(data){
+    var rs=data.realtime_status||{}, failed=rs.failed||[];
+    var sb=$("staleBanner"), st=$("staleText");
+    if(sb&&st){
+      if(failed.length){ st.textContent="⚠ 当前非最新数据，仅供参考："+failed.join("、")+" 实时价拉取失败，暂不给出策略"; sb.classList.remove("hidden"); }
+      else { sb.classList.add("hidden"); }
+    }
     var html=''
       + renderOverview(data)
       + renderSignals(data.signals||{})

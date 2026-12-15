@@ -5,7 +5,7 @@ import asyncio
 import json
 import os
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 import logging
@@ -15,7 +15,11 @@ from pipeline.kline_collector import KlineCollector
 from pipeline.kline_aggregator import KlineAggregator
 from pipeline.strategy_4h1h import Strategy4H1H
 from pipeline.ai_cache_manager import AICacheManager
-from pipeline.collectors import collect_intelligence, fetch_fear_greed_index
+from pipeline.collectors import (
+    collect_intelligence,
+    fetch_fear_greed_index,
+    fetch_realtime_tickers,
+)
 from storage import DATA_DIR, get_config_value
 
 logger = logging.getLogger(__name__)
@@ -138,52 +142,140 @@ def _mark_manual_refresh():
     _save_refresh_meta(meta)
 
 
+def _latest_closed_30m_close(db: DatabaseManager, symbol: str) -> Optional[float]:
+    """数据库里最新一根已收盘 30m 的收盘价（用于计算实时价偏离度）"""
+    try:
+        row = db.conn.execute(
+            "SELECT close FROM klines_30m WHERE symbol = ? ORDER BY open_time DESC LIMIT 1",
+            (symbol,),
+        ).fetchone()
+        return float(row["close"]) if row else None
+    except Exception:
+        return None
+
+
+def _build_realtime_block(
+    rt: Dict[str, Any],
+    signal: Dict[str, Any],
+    last_close: Optional[float],
+) -> Dict[str, Any]:
+    """
+    组装实时参照价：价格、来源、时间、所属 30m 区间、相对关键位的位置。
+    仅用于 1H/短期参照；4H 趋势始终基于 30m 聚合的已收盘 K 线。
+    """
+    now = datetime.now(timezone.utc)
+    start = now.replace(minute=0 if now.minute < 30 else 30, second=0, microsecond=0)
+    end = start + timedelta(minutes=30)
+
+    price = float(rt["price"])
+    t1 = signal.get("timing_1h") or {}
+    rl = signal.get("risk_levels") or {}
+
+    position: Dict[str, Any] = {}
+    if last_close:
+        position["vs_last_close_pct"] = round((price - last_close) / last_close * 100, 3)
+    ema21 = t1.get("ema21")
+    if ema21:
+        position["vs_ema21_pct"] = round((price - ema21) / ema21 * 100, 3)
+    bb_upper, bb_lower = t1.get("bb_upper"), t1.get("bb_lower")
+    if bb_upper is not None and bb_lower is not None and bb_upper > bb_lower:
+        pct_b = (price - bb_lower) / (bb_upper - bb_lower)
+        position["bb_pct_b"] = round(pct_b, 3)
+        position["bb_zone"] = (
+            "下轨下方" if pct_b < 0
+            else "下轨-中轨" if pct_b < 0.5
+            else "中轨-上轨" if pct_b <= 1
+            else "上轨上方"
+        )
+    for key, label in (
+        ("stop_loss", "stop_loss"),
+        ("take_profit_1", "tp1"),
+        ("take_profit_2", "tp2"),
+    ):
+        level = rl.get(key)
+        if level:
+            position[f"vs_{label}_pct"] = round((price - level) / level * 100, 3)
+
+    return {
+        "price": price,
+        "source": "ticker",
+        "ts": rt.get("ts") or _now_iso(),
+        "exchange": rt.get("exchange"),
+        "kline_range": f"{start.strftime('%H:%M')}-{end.strftime('%H:%M')}",
+        "position": position,
+    }
+
+
 async def _run_pipeline_async() -> Dict[str, Any]:
     # 初始化数据库
     db = DatabaseManager(DB_PATH)
 
-    # 步骤 1：L1 采集 30m K线
-    update_state(True, "1/5 正在采集 30m K线数据")
+    # 步骤 1：L1 采集 30m K线（只存 0/30 分整点的已收盘数据）
+    update_state(True, "1/6 正在采集 30m K线数据")
     collector = KlineCollector(db)
     collection_result = await collector.collect_all_symbols()
     logger.info(f"[采集] 完成：成功 {collection_result['success_count']}，失败 {collection_result['failure_count']}")
 
     # 步骤 2：清理过期数据
-    update_state(True, "2/5 正在清理过期数据")
+    update_state(True, "2/6 正在清理过期数据")
     cleanup_stats = db.cleanup_expired_data()
     logger.info(f"[清理] 30m: {cleanup_stats['klines_30m_deleted']} 条，1d: {cleanup_stats['klines_1d_deleted']} 条")
 
-    # 步骤 3：L2 聚合 + 策略计算
-    update_state(True, "3/5 正在计算多周期策略")
+    symbols = get_config_value("symbols", ["BTC/USDT", "ETH/USDT", "SOL/USDT"])
+
+    # 步骤 3：拉取实时参照价（仅 1H/短期参照；拉不到的币种不出策略、不做 AI）
+    update_state(True, "3/6 正在获取实时参照价")
+    realtime = await fetch_realtime_tickers(symbols)
+    ok_symbols = [s for s in symbols if (realtime.get(s) or {}).get("success")]
+    failed_symbols = [s for s in symbols if s not in ok_symbols]
+    logger.info(
+        f"[实时价] 成功 {len(ok_symbols)} 个，失败 {len(failed_symbols)} 个"
+        + (f"（{', '.join(failed_symbols)}）" if failed_symbols else "")
+    )
+
+    # 步骤 4：L2 聚合 + 策略计算（4H 只用 30m 聚合收盘数据；实时价只进 1H 参照块）
+    update_state(True, "4/6 正在计算多周期策略")
     aggregator = KlineAggregator(db)
     strategy = Strategy4H1H(aggregator)
 
     atr_sl = float(get_config_value("atr_sl_multiplier", 1.5))
     atr_tp = float(get_config_value("atr_tp_multiplier", 3.0))
 
-    symbols = get_config_value("symbols", ["BTC/USDT", "ETH/USDT", "SOL/USDT"])
     signals: Dict[str, Any] = {}
 
     for symbol in symbols:
+        if symbol in failed_symbols:
+            signals[symbol] = {
+                "symbol": symbol,
+                "status": "no_realtime",
+                "error": "实时价拉取失败，暂不给出策略（非最新数据，仅供参考）",
+            }
+            continue
         try:
-            signals[symbol] = strategy.generate_signal(symbol, atr_sl, atr_tp)
+            signal = strategy.generate_signal(symbol, atr_sl, atr_tp)
+            if "error" not in signal:
+                signal["realtime"] = _build_realtime_block(
+                    realtime[symbol],
+                    signal,
+                    _latest_closed_30m_close(db, symbol),
+                )
+            signals[symbol] = signal
         except Exception as e:
             logger.error(f"[策略计算] {symbol} 失败: {e}")
             signals[symbol] = {"symbol": symbol, "error": str(e)[:200]}
 
-    # 步骤 4：采集情报
-    update_state(True, "4/5 正在采集金融情报")
+    # 步骤 5：采集情报
+    update_state(True, "5/6 正在采集金融情报")
     intelligence = await collect_intelligence()
     fear_greed = await fetch_fear_greed_index()
 
-    # 步骤 5：AI 分析（带缓存）
-    update_state(True, "5/5 正在生成 AI 分析")
+    # 步骤 6：AI 分析（只对拿到实时价的币种执行；无实时价不调模型，省 token）
+    update_state(True, "6/6 正在生成 AI 分析")
     cache_manager = AICacheManager(db)
 
-    # 对每个币种生成 AI 分析（带缓存）
     ai_analyses: Dict[str, Any] = {}
     for symbol, signal in signals.items():
-        if "error" not in signal:
+        if "error" not in signal and "realtime" in signal:
             try:
                 ai_analyses[symbol] = await cache_manager.get_or_generate_ai_analysis(
                     symbol, "4h", intelligence, fear_greed, signal
@@ -198,6 +290,10 @@ async def _run_pipeline_async() -> Dict[str, Any]:
         "generated_at": _now_iso(),
         "collection_stats": collection_result,
         "cleanup_stats": cleanup_stats,
+        "realtime_status": {
+            "ok": ok_symbols,
+            "failed": failed_symbols,
+        },
         "signals": signals,
         "ai_analyses": ai_analyses,
         "intelligence": intelligence,

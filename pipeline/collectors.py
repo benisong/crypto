@@ -2,7 +2,7 @@
 盘面 + 四维全景金融情报采集
 """
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Any
 from urllib.parse import quote
 
@@ -171,6 +171,63 @@ async def collect_market_data(symbol: str) -> Dict[str, Any]:
         "success": False,
         "error": " | ".join(errors),
     }
+
+
+async def fetch_realtime_tickers(symbols: List[str]) -> Dict[str, Dict[str, Any]]:
+    """
+    拉取 ticker 实时价，仅作 1H/短期策略参照，不写入 K 线库、不参与 4H 计算。
+    每个币种独立成败；所有候选交易所都失败时返回 success=False。
+    """
+
+    def _fetch_sync() -> Dict[str, Dict[str, Any]]:
+        result: Dict[str, Dict[str, Any]] = {}
+        last_err = ""
+        for name in _exchange_candidates():
+            exchange_config = {
+                "enableRateLimit": True,
+                "timeout": 5000,
+                "options": {"defaultType": "future"},
+            }
+            proxies = ccxt_proxies()
+            if proxies:
+                exchange_config["proxies"] = proxies
+            try:
+                exchange = getattr(ccxt, name)(exchange_config)
+                exchange.load_markets()
+            except Exception as e:
+                last_err = f"{name}: {str(e).splitlines()[0][:160]}"
+                continue
+
+            for symbol in symbols:
+                try:
+                    resolved = _resolve_symbol(exchange, symbol)
+                    ticker = exchange.fetch_ticker(resolved)
+                    price = ticker.get("last")
+                    if price is None:
+                        raise ValueError("ticker 无 last 价格")
+                    result[symbol] = {
+                        "success": True,
+                        "price": float(price),
+                        "ts": ticker.get("datetime")
+                        or datetime.now(timezone.utc).isoformat(),
+                        "exchange": name,
+                    }
+                except Exception as e:
+                    result.setdefault(symbol, {
+                        "success": False,
+                        "error": f"{name}: {str(e).splitlines()[0][:160]}",
+                    })
+
+            if any(item.get("success") for item in result.values()):
+                return result
+
+        for symbol in symbols:
+            result.setdefault(
+                symbol, {"success": False, "error": last_err or "无可用交易所"}
+            )
+        return result
+
+    return await asyncio.to_thread(_fetch_sync)
 
 
 async def fetch_rss_feed(url: str, tag: str, timeout: int = 10) -> List[Dict[str, str]]:

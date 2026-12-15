@@ -223,6 +223,7 @@ async def generate_briefing(
 
     # 3. 币种技术信号
     signals_summary = ""
+    realtime_lines: List[str] = []
     for symbol, signal in signals.items():
         if "error" in signal:
             signals_summary += f"\n{symbol}: 数据异常"
@@ -235,6 +236,28 @@ async def generate_briefing(
             _dir_map = {"bullish": "多头", "bearish": "空头", "neutral": "震荡"}
             status = _dir_map.get(d4.get("direction"), "未知")
             price = t1.get("close", signal.get("current_price"))
+            rt = signal.get("realtime") or {}
+            rt_pos = rt.get("position") or {}
+            if rt:
+                bits = []
+                if rt_pos.get("vs_last_close_pct") is not None:
+                    bits.append(f"较最新30m收盘 {rt_pos['vs_last_close_pct']:+.2f}%")
+                if rt_pos.get("vs_ema21_pct") is not None:
+                    side = "上方" if rt_pos["vs_ema21_pct"] >= 0 else "下方"
+                    bits.append(f"1H EMA21 {side} {abs(rt_pos['vs_ema21_pct']):.2f}%")
+                if rt_pos.get("bb_pct_b") is not None:
+                    bits.append(f"布林带{rt_pos.get('bb_zone', '')}（%B {rt_pos['bb_pct_b']:.2f}）")
+                if rt_pos.get("vs_stop_loss_pct") is not None:
+                    bits.append(f"距止损 {rt_pos['vs_stop_loss_pct']:+.2f}%")
+                if rt_pos.get("vs_tp1_pct") is not None:
+                    bits.append(f"距止盈1 {rt_pos['vs_tp1_pct']:+.2f}%")
+                if rt_pos.get("vs_tp2_pct") is not None:
+                    bits.append(f"距止盈2 {rt_pos['vs_tp2_pct']:+.2f}%")
+                realtime_lines.append(
+                    f"- {symbol}: ${_fmt_price(rt.get('price'))}"
+                    f"（{rt.get('source')}，{rt.get('ts')}，所属30m区间 {rt.get('kline_range')}；"
+                    + "；".join(bits) + "）"
+                )
             signals_summary += f"""
 {symbol}:
 - 4H 方向: {status}（趋势强度 {d4.get('trend_strength', '未知')}, ADX {_fmt_ind(d4.get('adx'), 1)}）
@@ -242,7 +265,7 @@ async def generate_briefing(
 - 1H RSI: {_fmt_ind(t1.get('rsi'), 1)}（{t1.get('rsi_signal', '')}）
 - 1H MACD柱: {_fmt_macd(t1.get('macd_hist'))}（{t1.get('macd_signal', '')}）
 - 1H 布林带位置: {t1.get('bb_position', '')}（%B {_fmt_ind(t1.get('bb_pct_b'), 2)}）
-- 当前价格: ${_fmt_price(price)}
+- 最新收盘价（30m 聚合）: ${_fmt_price(price)}
 """
         else:
             signals_summary += f"""
@@ -263,6 +286,8 @@ async def generate_briefing(
             if rl.get("risk_reward_ratio") is not None:
                 signals_summary += f"- 盈亏比: {_fmt_ind(rl.get('risk_reward_ratio'), 2)}, 仓位: {rl.get('position_size')}\n"
 
+    realtime_summary = "\n".join(realtime_lines) if realtime_lines else "暂无实时价"
+
     # 构建完整 prompt
     user_prompt = f"""
 请基于以下信息，生成一份投研简报（JSON 格式）：
@@ -279,8 +304,15 @@ async def generate_briefing(
 **市场情绪**:
 - 恐慌贪婪指数: {fg_value} ({fg_label})
 
-**技术面信号**:
+**技术面信号**（4H/1H 指标基于数据库 30m 已收盘 K 线聚合）:
 {signals_summary}
+
+**实时参照价（仅用于 1H/短期判断，禁止用于推导 4H 趋势）**:
+{realtime_summary}
+
+**数据口径**:
+- 4H 方向、EMA/ADX/ATR 等指标只基于 30m 聚合的已收盘 K 线；不得用实时价推导或修改 4H 趋势结论。
+- 实时价仅作为 1H/短期入场时机的参照；引用实时价时必须说明其所属 30m 区间和来源（ticker）。
 
 **输出格式**（严格 JSON）:
 {{
