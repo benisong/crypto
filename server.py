@@ -599,6 +599,108 @@ async def compute_trade_plan(
     return plan
 
 
+# ---------- 实盘下单记录 ----------
+
+class TradeCreate(BaseModel):
+    plan_id: Optional[int] = None
+    symbol: str
+    direction: str  # long / short
+    leverage: Optional[float] = None
+    note: Optional[str] = None
+    open: dict  # 开仓事件：price, qty, stop_loss, take_profit_1/2, fee, ts
+
+
+def _planned_from_plan(db, plan_id: int, symbol: str) -> dict:
+    """从某次仓位试算里取出该币种的计划值（best 或备选）"""
+    row = db.get_trade_plan(plan_id)
+    if not row:
+        raise HTTPException(status_code=404, detail=f"计划 #{plan_id} 不存在")
+    result = json.loads(row["result_json"])
+    for c in [result.get("best")] + (result.get("candidates") or []):
+        if c and c.get("symbol") == symbol:
+            keys = ("entry_type", "entry_price", "stop_loss", "take_profit_1",
+                    "take_profit_2", "qty", "margin", "max_loss", "live_price")
+            return {k: c.get(k) for k in keys}
+    return {}
+
+
+def _ledger_db():
+    from database import DatabaseManager
+    from pipeline.runner import DB_PATH
+    return DatabaseManager(DB_PATH)
+
+
+def _now_z() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+@app.post("/api/trades")
+async def create_trade(req: TradeCreate, session_id: Optional[str] = Cookie(None)):
+    """记录一笔实际开仓（可关联仓位计划 plan_id，偏差会自动计算）"""
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+    from pipeline.trade_ledger import LedgerError, apply_events, deviation, validate_event
+
+    db = _ledger_db()
+    planned = _planned_from_plan(db, req.plan_id, req.symbol) if req.plan_id else {}
+    now = _now_z()
+    try:
+        ev = validate_event({**req.open, "type": "open", "ts": req.open.get("ts") or now}, None)
+        state = apply_events(req.direction, [ev])
+    except LedgerError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    dev = deviation(req.direction, planned, state)
+    trade_id = db.create_trade(
+        req.plan_id, req.symbol, req.direction, req.leverage, req.note, planned, ev, state, dev, now
+    )
+    return db.get_trade(trade_id)
+
+
+@app.post("/api/trades/{trade_id}/events")
+async def add_trade_event(trade_id: int, event: dict, session_id: Optional[str] = Cookie(None)):
+    """追加一条事件：add / reduce / close / move_sl / move_tp / fee / note"""
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+    from pipeline.trade_ledger import LedgerError, apply_events, deviation, validate_event
+
+    db = _ledger_db()
+    trade = db.get_trade(trade_id)
+    if not trade:
+        raise HTTPException(status_code=404, detail="交易不存在")
+    now = _now_z()
+    history = [{k: v for k, v in e.items() if k not in ("seq", "recorded_at")}
+               for e in db.get_trade_events(trade_id)]
+    try:
+        prev = apply_events(trade["direction"], history)
+        norm = validate_event({**event, "ts": event.get("ts") or now}, prev)
+        state = apply_events(trade["direction"], history + [norm])
+    except LedgerError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    dev = deviation(trade["direction"], trade["planned"], state)
+    db.append_trade_event(trade_id, norm, state, dev, now)
+    return db.get_trade(trade_id)
+
+
+@app.get("/api/trades")
+async def list_trades(status: Optional[str] = None, limit: int = 50,
+                      session_id: Optional[str] = Cookie(None)):
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+    return {"trades": _ledger_db().list_trades(status, max(1, min(limit, 500)))}
+
+
+@app.get("/api/trades/{trade_id}")
+async def get_trade(trade_id: int, session_id: Optional[str] = Cookie(None)):
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+    db = _ledger_db()
+    trade = db.get_trade(trade_id)
+    if not trade:
+        raise HTTPException(status_code=404, detail="交易不存在")
+    trade["events"] = db.get_trade_events(trade_id)
+    return trade
+
+
 @app.get("/api/signals/schema")
 async def get_schema(request: Request, session_id: Optional[str] = Cookie(None)):
     """返回前端对接文档"""

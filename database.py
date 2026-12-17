@@ -12,7 +12,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def _json_default(o):
@@ -126,6 +126,34 @@ CREATE TABLE IF NOT EXISTS trade_plans (
 );
 CREATE INDEX IF NOT EXISTS idx_trade_plans_created ON trade_plans(created_at);
 CREATE INDEX IF NOT EXISTS idx_trade_plans_symbol ON trade_plans(symbol);
+
+-- 实盘交易（可关联某次仓位计划，也可手动录入）；状态由 trade_events 推导后缓存在此
+CREATE TABLE IF NOT EXISTS trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id INTEGER,
+    symbol TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    leverage REAL,
+    status TEXT NOT NULL,
+    planned_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    deviation_json TEXT,
+    note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
+
+-- 交易事件流（只追加；开仓/加仓/减仓/平仓/改止损止盈/费用/备注）
+CREATE TABLE IF NOT EXISTS trade_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    event_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(trade_id, seq)
+);
 """
 
 
@@ -394,6 +422,82 @@ class DatabaseManager:
                 ),
             )
             return int(cur.lastrowid)
+
+    # ---------- 实盘交易 ----------
+
+    def get_trade_plan(self, plan_id: int) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute("SELECT * FROM trade_plans WHERE id = ?", (plan_id,)).fetchone()
+        return dict(row) if row else None
+
+    def get_trade_events(self, trade_id: int) -> List[Dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT seq, event_json, created_at FROM trade_events WHERE trade_id = ? ORDER BY seq",
+            (trade_id,),
+        ).fetchall()
+        return [{**json.loads(r["event_json"]), "seq": r["seq"], "recorded_at": r["created_at"]} for r in rows]
+
+    def create_trade(
+        self, plan_id: Optional[int], symbol: str, direction: str, leverage: Optional[float],
+        note: Optional[str], planned: Dict[str, Any], first_event: Dict[str, Any], state: Dict[str, Any],
+        dev: Dict[str, Any], now: str,
+    ) -> int:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO trades (plan_id, symbol, direction, leverage, status, planned_json,
+                    created_at, updated_at, state_json, deviation_json, note)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+                (plan_id, symbol, direction, leverage, state["status"],
+                 json.dumps(planned, ensure_ascii=False), now, now,
+                 json.dumps(state, ensure_ascii=False), json.dumps(dev, ensure_ascii=False), note),
+            )
+            trade_id = int(cur.lastrowid)
+            conn.execute(
+                "INSERT INTO trade_events (trade_id, seq, type, event_json, created_at) VALUES (?, 1, ?, ?, ?)",
+                (trade_id, first_event["type"], json.dumps(first_event, ensure_ascii=False), now),
+            )
+            return trade_id
+
+    def append_trade_event(
+        self, trade_id: int, event: Dict[str, Any], state: Dict[str, Any],
+        dev: Dict[str, Any], now: str,
+    ) -> int:
+        with self.transaction() as conn:
+            seq = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM trade_events WHERE trade_id = ?", (trade_id,)
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO trade_events (trade_id, seq, type, event_json, created_at) VALUES (?, ?, ?, ?, ?)",
+                (trade_id, seq, event["type"], json.dumps(event, ensure_ascii=False), now),
+            )
+            conn.execute(
+                "UPDATE trades SET status = ?, updated_at = ?, state_json = ?, deviation_json = ? WHERE id = ?",
+                (state["status"], now, json.dumps(state, ensure_ascii=False),
+                 json.dumps(dev, ensure_ascii=False), trade_id),
+            )
+            return int(seq)
+
+    def get_trade(self, trade_id: int) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+        return self._trade_row(row) if row else None
+
+    def list_trades(self, status: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+        q, args = "SELECT * FROM trades", []
+        if status:
+            q += " WHERE status = ?"
+            args.append(status)
+        q += " ORDER BY id DESC LIMIT ?"
+        args.append(int(limit))
+        return [self._trade_row(r) for r in self.conn.execute(q, args).fetchall()]
+
+    @staticmethod
+    def _trade_row(row) -> Dict[str, Any]:
+        d = dict(row)
+        d["state"] = json.loads(d.pop("state_json"))
+        d["deviation"] = json.loads(d.pop("deviation_json") or "{}")
+        d["planned"] = json.loads(d.pop("planned_json") or "{}")
+        return d
 
     def get_database_size(self) -> int:
         """返回数据库文件大小（字节）"""
