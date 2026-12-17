@@ -1,5 +1,5 @@
 """
-数据看板 /news —— 只读展示页面（纯前端，不改动任何后端代码）
+数据看板 /news —— 展示页面（仓位计算调用后端 POST /api/plans/compute）
 
 适配 Crypto Signal V2.0 数据结构，并向后兼容旧结构：
 - V2.0 signals[symbol] = {direction_4h, timing_1h, risk_levels, wait_for_pullback, consolidation_breakout}
@@ -12,6 +12,7 @@
   GET  /api/signals/status     （轮询，V2 返回 version 字段）
   POST /api/signals/refresh    （触发刷新）
   GET  /api/signals/periods    （多周期 K 线，V2 新增）
+  POST /api/plans/compute      （仓位试算，后端计算并落库）
 本模块只“附加”页面外壳与 /news/history 只读端点，复用 server:app，不动后端逻辑。
 """
 from typing import Optional
@@ -326,7 +327,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
     <div class="calc">
       <div class="calchead">
         <span class="t">🧮 带单仓位计算</span>
-        <span class="s">按当前信号测算：单笔保证金占余额 1%–3%，单笔止损亏损不超过 5%</span>
+        <span class="s">后端按实时价测算并记录：单笔止损亏损不超过余额 5%</span>
       </div>
       <div class="calcform">
         <label class="fld"><span>账户余额 (USDT)</span>
@@ -346,7 +347,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
       </div>
       <div id="calcMsg" class="calcmsg"></div>
       <div id="calcOut"></div>
-      <div class="calcfoot">可执行条件：4H ADX ≥ 25 且止损距离 2%–4%（近 120 天回测里该区间平均 +0.17R，其余区间接近零或为负）。止盈止损取信号价位，金额不含手续费与滑点；杠杆越高允许的入场金额越小（受 5% 亏损上限约束）。</div>
+      <div class="calcfoot">由后端计算并记录每次试算：用下单时实时价重新校验止损/止盈与盈亏比；1H 过热时改为 EMA21 限价挂单。默认条件：4H ADX ≥ 25、止损距离 2%–4%、盈亏比 ≥ 1.5、单笔亏损 ≤ 余额 5%（可在配置 plan_rules 调整）。金额不含手续费与滑点。</div>
     </div>
   </section>
 
@@ -370,7 +371,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
 <script>
 (function(){
   "use strict";
-  var STATE = { data:null, version:0, authed:false, polling:false, timer:null, mpSymbol:null, mpPeriod:"4h", calcBound:false, staleMin:0 };
+  var STATE = { data:null, version:0, authed:false, polling:false, timer:null, mpSymbol:null, mpPeriod:"4h", calcBound:false, staleMin:0, calcTimer:null, calcSeq:0 };
 
   function $(id){ return document.getElementById(id); }
   function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g,function(c){
@@ -676,88 +677,73 @@ NEWS_HTML = r"""<!DOCTYPE html>
     recomputeCalc();
   }
 
-  // 单个币种的可执行性判断：只判断「今天能不能做」
-  function calcPlan(sym, dir, P, rl, B, L, inp, adx){
-    var d=Math.abs(P-rl.stop_loss); if(!(d>0)) return null;
-    var riskPct=d/P, why=[];
-    if(adx==null || adx<25) why.push((adx!=null?("趋势强度不足（ADX "+adx.toFixed(1)+"）"):"趋势强度不足"));
-    if(riskPct<0.02) why.push("波动偏低（止损距离 "+pctFmt(riskPct)+"），容易震荡");
-    else if(riskPct>0.04) why.push("波动过大（止损距离 "+pctFmt(riskPct)+"）");
-    if(why.length) return { ok:false, why:why };
-
-    var mCap=(0.05*B)/(L*riskPct), m, capped=false;
-    if(inp.pct>0){ m=B*inp.pct/100; if(m>mCap){ m=mCap; capped=true; } }
-    else { m=Math.min(B*0.03,mCap); if(mCap<B*0.03) capped=true; }
-    if(m < B*0.01){
-      return { ok:false, why:["当前 "+L+"x 杠杆下，即使只投 1% 也会超过余额 5% 的亏损上限（建议杠杆 ≤ "+Math.floor(5/riskPct)+"x）"] };
-    }
-    var qty=m*L/P, notional=m*L, loss=qty*d;
-    var tp1=rl.take_profit_1, tp2=rl.take_profit_2;
-    return { ok:true, sym:sym, dir:dir, P:P, sl:rl.stop_loss, tp1:tp1, tp2:tp2,
-             m:m, notional:notional, qty:qty, loss:loss,
-             p1:(tp1!=null)?qty*Math.abs(tp1-P):null, p2:(tp2!=null)?qty*Math.abs(tp2-P):null,
-             rr:(tp1!=null)?Math.abs(tp1-P)/d:null, adx:adx, capped:capped, riskPct:riskPct };
-  }
-
+  // 仓位计算已移到后端：POST /api/plans/compute（现拉实时价、校验止损/止盈、每次试算落库）
+  // 输入变化后防抖 600ms 再请求；只渲染最后一次请求的结果
   function recomputeCalc(){
     var out=$("calcOut"), msg=$("calcMsg"), data=STATE.data; if(!out||!msg) return;
     var inp=calcInputs();
     if(!data||!data.signals){ out.innerHTML=""; return; }
-    var rs=data.realtime_status||{}, failed=rs.failed||[], allSyms=Object.keys(data.signals);
-    if(failed.length && allSyms.length && allSyms.every(function(s){return failed.indexOf(s)>=0;})){
-      msg.className="calcmsg";
-      msg.textContent="⚠ 当前非最新数据（实时价拉取失败），暂不给出策略，仅供参考。";
-      out.innerHTML=""; return;
-    }
     if(!inp.bal||!inp.lev){
       msg.className="calcmsg";
       msg.textContent="填入账户余额，选择杠杆后，这里会直接告诉你今天做不做、做哪一单、投多少。";
       out.innerHTML=""; return;
     }
-    var B=inp.bal, L=inp.lev, plans=[], skips=[];
-    Object.keys(data.signals).sort().forEach(function(sym){
-      var sig=data.signals[sym]; if(!sig) return;
-      if(sig.error){ skips.push({sym:sym, why:[sig.status==="no_realtime"?"实时价拉取失败，暂不给出策略（非最新数据）":String(sig.error)]}); return; }
-      if(!isV2Signal(sig)) return;
-      var dir=(sig.direction_4h||{}).direction;
-      if(dir!=="bullish"&&dir!=="bearish"){ skips.push({sym:sym, why:["4H 方向不明（震荡），不做"]}); return; }
-      var P=getPrice(sig), rl=sig.risk_levels||{}; if(P==null||rl.stop_loss==null) return;
-      var pl=calcPlan(sym, dir, P, rl, B, L, inp, (sig.direction_4h||{}).adx); if(!pl) return;
-      if(pl.ok) plans.push(pl); else skips.push({sym:sym, why:pl.why});
-    });
+    clearTimeout(STATE.calcTimer);
+    msg.className="calcmsg"; msg.textContent="⏳ 正在用实时价计算…";
+    STATE.calcTimer=setTimeout(function(){ fetchPlan(inp); }, 600);
+  }
 
+  async function fetchPlan(inp){
+    var out=$("calcOut"), msg=$("calcMsg"), seq=++STATE.calcSeq, res, plan;
+    try{
+      res=await fetch("/api/plans/compute",{method:"POST",credentials:"include",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({balance:inp.bal, leverage:inp.lev, margin_pct:inp.pct})});
+      if(seq!==STATE.calcSeq) return;
+      if(res.status===401){ showLogin(); return; }
+      plan=await res.json();
+      if(!res.ok){ msg.textContent="⚠ 计算失败："+(plan.detail||("HTTP "+res.status)); out.innerHTML=""; return; }
+    }catch(e){ if(seq===STATE.calcSeq){ msg.textContent="⚠ 计算请求失败，请稍后重试"; out.innerHTML=""; } return; }
+    renderPlan(plan, inp);
+  }
+
+  function renderPlan(plan, inp){
+    var out=$("calcOut"), msg=$("calcMsg"), B=inp.bal, L=inp.lev;
     msg.className="calcmsg";
-    msg.textContent=(STATE.staleMin>150?("⚠ 数据已过期 "+Math.round(STATE.staleMin/60)+" 小时，先刷新再下单。 "):"")
-      +"本金 "+money(B)+" · "+L+"x"+(inp.pct>0?(" · 单笔 "+inp.pct+"%"):" · 单笔 1%–3%");
-
-    var html="";
-    if(plans.length){
-      plans.sort(function(a,b){ return (b.adx||0)-(a.adx||0); });
-      var b=plans[0], ds=dirStyle(b.dir), base=b.sym.split("/")[0];
+    msg.textContent=(plan.warnings||[]).map(function(w){return "⚠ "+w+" ";}).join("")
+      +"本金 "+money(B)+" · "+L+"x"+(inp.pct>0?(" · 单笔 "+inp.pct+"%"):" · 单笔默认 "+plan.rules.default_margin_pct+"%")
+      +" · 信号 v"+esc(plan.signal_version)+(plan.plan_id?(" · 已记录 #"+plan.plan_id):"");
+    var html="", b=plan.best;
+    if(b){
+      var ds=dirStyle(b.direction), base=b.symbol.split("/")[0], lim=b.entry_type==="limit";
       html+='<div class="today ok">'
-        +'<div class="tv">✅ 今天可以做 1 单：<b>'+esc(b.sym)+'</b> <span class="tbadge" style="color:'+ds.c+';background:'+ds.bg+';border-color:'+ds.b+'">'+esc(ds.l)+'</span></div>'
+        +'<div class="tv">✅ 今天可以做 1 单：<b>'+esc(b.symbol)+'</b> <span class="tbadge" style="color:'+ds.c+';background:'+ds.bg+';border-color:'+ds.b+'">'+esc(ds.l)+'</span>'
+          +(lim?' <span class="tbadge">限价挂单</span>':' <span class="tbadge">现价</span>')+'</div>'
         +'<div class="trow">'
-          +'<div class="tcell"><div class="tk">投入（保证金）</div><div class="tval">'+money(b.m)+'</div><div class="tsub">名义仓位 '+money(b.notional)+'</div></div>'
-          +'<div class="tcell"><div class="tk">止损亏损</div><div class="tval" style="color:#dc2626">-'+money(b.loss)+'</div><div class="tsub">止损价 '+fmtPrice(b.sl)+'</div></div>'
-          +'<div class="tcell"><div class="tk">止盈1</div><div class="tval" style="color:#15803d">'+(b.p1!=null?("+"+money(b.p1)):"—")+'</div><div class="tsub">'+(b.tp1!=null?fmtPrice(b.tp1):"—")+'</div></div>'
-          +'<div class="tcell"><div class="tk">止盈2</div><div class="tval" style="color:#15803d">'+(b.p2!=null?("+"+money(b.p2)):"—")+'</div><div class="tsub">'+(b.tp2!=null?fmtPrice(b.tp2):"—")+'</div></div>'
+          +'<div class="tcell"><div class="tk">入场价</div><div class="tval">'+fmtPrice(b.entry_price)+'</div><div class="tsub">实时 '+fmtPrice(b.live_price)+'</div></div>'
+          +'<div class="tcell"><div class="tk">投入（保证金）</div><div class="tval">'+money(b.margin)+'</div><div class="tsub">名义仓位 '+money(b.notional)+'</div></div>'
+          +'<div class="tcell"><div class="tk">止损亏损</div><div class="tval" style="color:#dc2626">-'+money(b.max_loss)+'</div><div class="tsub">止损价 '+fmtPrice(b.stop_loss)+'</div></div>'
+          +'<div class="tcell"><div class="tk">止盈1</div><div class="tval" style="color:#15803d">+'+money(b.profit_tp1)+'</div><div class="tsub">'+fmtPrice(b.take_profit_1)+'</div></div>'
+          +'<div class="tcell"><div class="tk">止盈2</div><div class="tval" style="color:#15803d">'+(b.profit_tp2!=null?("+"+money(b.profit_tp2)):"—")+'</div><div class="tsub">'+(b.take_profit_2!=null?fmtPrice(b.take_profit_2):"—")+'</div></div>'
         +'</div>'
-        +'<div class="tn">数量 '+qtyFmt(b.qty)+' '+esc(base)+' · 盈亏比 '+(b.rr!=null?b.rr.toFixed(2):"—")+' · 亏损占余额 '+pctFmt(b.loss/B)+((b.capped)?' · 已按 5% 上限下调':'')+'</div>'
+        +'<div class="tn">数量 '+qtyFmt(b.qty)+' '+esc(base)+' · 盈亏比 '+b.rr.toFixed(2)+' · 止损距离 '+b.sl_dist_pct.toFixed(2)+'% · 亏损占余额 '+b.loss_pct_of_balance.toFixed(2)+'%'+(b.capped?' · 已按 '+plan.rules.max_loss_pct+'% 上限下调':'')+'</div>'
+        +(b.notes||[]).map(function(n){return '<div class="tn">'+esc(n)+'</div>';}).join("")
         +'<div class="tn">挂好止损和止盈就不用盯盘；今天做完这一单就收手。</div>'
         +'</div>';
-      if(plans.length>1){
-        html+='<div class="tmore">另有 '+(plans.length-1)+' 个同样合格的信号（'+plans.slice(1).map(function(x){return esc(x.sym.split("/")[0]);}).join("、")+'），备用即可，不必都做。</div>';
+      if(plan.candidates.length>1){
+        html+='<div class="tmore">另有 '+(plan.candidates.length-1)+' 个同样合格的信号（'+plan.candidates.slice(1).map(function(x){return esc(x.symbol.split("/")[0]);}).join("、")+'），备用即可，不必都做。</div>';
       }
     }else{
       html+='<div class="today no">'
         +'<div class="tv">⛔ 今天不做</div>'
-        +'<div class="tn">'+(STATE.staleMin>150?("⚠ 数据已过期 "+Math.round(STATE.staleMin/60)+" 小时，先点右上角刷新。 "):"")+'当前没有适合下单的信号，空仓也是正常操作。</div>'
+        +'<div class="tn">'+((plan.warnings||[]).length?("⚠ "+esc(plan.warnings.join("；"))+" "):"")+'当前没有适合下单的信号，空仓也是正常操作。</div>'
         +'<div class="tn">明天或下次刷新再看，不用勉强。</div>'
         +'</div>';
     }
+    var skips=plan.skips||[];
     if(skips.length){
-      html+='<details class="tskip"><summary>其余 '+(skips.length)+' 个币种为什么不推荐</summary>'
-        + skips.map(function(sk){ return '<div class="tline"><b>'+esc(sk.sym)+'</b>：'+sk.why.join("；")+'</div>'; }).join("")
+      html+='<details class="tskip"><summary>其余 '+skips.length+' 个币种为什么不推荐</summary>'
+        + skips.map(function(sk){ return '<div class="tline"><b>'+esc(sk.symbol)+'</b>：'+esc(sk.reasons.join("；"))+'</div>'; }).join("")
         +'</details>';
     }
     out.innerHTML=html;

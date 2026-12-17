@@ -537,6 +537,68 @@ async def get_signals(request: Request, session_id: Optional[str] = Cookie(None)
     return data
 
 
+class PlanRequest(BaseModel):
+    balance: float
+    leverage: float
+    margin_pct: float = 0.0
+
+
+@app.post("/api/plans/compute")
+async def compute_trade_plan(
+    req: PlanRequest, request: Request, session_id: Optional[str] = Cookie(None)
+):
+    """
+    后端仓位试算：读最新信号 + 现拉实时价 → 计算「今天做不做、做哪一单、投多少」，
+    每次结果都落库到 trade_plans（含输入、实时价、完整结果），返回 plan_id。
+    """
+    if not auth.verify_session(session_id):
+        raise HTTPException(status_code=401, detail="未登录")
+    if not (req.balance > 0 and req.leverage > 0) or req.leverage > 200 or req.margin_pct < 0:
+        raise HTTPException(status_code=400, detail="余额/杠杆/单笔占比不合法")
+    if not LATEST_SIGNAL_FILE.exists():
+        raise HTTPException(status_code=404, detail="暂无信号数据，请先触发刷新")
+
+    from database import DatabaseManager
+    from pipeline.collectors import fetch_realtime_tickers
+    from pipeline.position_planner import compute_plan, merge_rules
+    from pipeline.runner import DB_PATH
+
+    with open(LATEST_SIGNAL_FILE, "r", encoding="utf-8") as f:
+        signal_doc = json.load(f)
+
+    symbols = list((signal_doc.get("signals") or {}).keys())
+    tickers = await fetch_realtime_tickers(symbols) if symbols else {}
+    live_prices = {
+        s: (t.get("price") if t.get("success") else None) for s, t in tickers.items()
+    }
+
+    age_min = None
+    try:
+        gen = datetime.fromisoformat(str(signal_doc.get("generated_at")).replace("Z", "+00:00"))
+        age_min = (datetime.now(timezone.utc) - gen).total_seconds() / 60
+    except Exception:
+        pass
+
+    plan = compute_plan(
+        signal_doc,
+        live_prices,
+        req.balance,
+        req.leverage,
+        req.margin_pct,
+        rules=merge_rules(storage.get_config_value("plan_rules", {})),
+        signal_age_minutes=age_min,
+    )
+    plan["created_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    plan["live_prices"] = live_prices
+    try:
+        plan["plan_id"] = DatabaseManager(DB_PATH).insert_trade_plan(plan, live_prices)
+    except Exception as e:
+        logger.error(f"[仓位计划] 落库失败: {e}")
+        plan["plan_id"] = None
+        plan["warnings"].append("本次试算未能保存到数据库")
+    return plan
+
+
 @app.get("/api/signals/schema")
 async def get_schema(request: Request, session_id: Optional[str] = Cookie(None)):
     """返回前端对接文档"""

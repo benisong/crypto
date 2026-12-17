@@ -12,7 +12,14 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+
+def _json_default(o):
+    """numpy 标量等转原生类型"""
+    if hasattr(o, "item"):
+        return o.item()
+    raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
 
 SCHEMA_SQL = """
 -- 元数据表（追踪 schema 版本）
@@ -83,6 +90,42 @@ CREATE TABLE IF NOT EXISTS morning_reports (
     market_sentiment TEXT,
     fear_greed_index INTEGER
 );
+
+-- 信号快照（每次流水线产出的完整信号，永久保留，用于复盘）
+CREATE TABLE IF NOT EXISTS signal_snapshots (
+    version INTEGER PRIMARY KEY,
+    generated_at TEXT NOT NULL,
+    trigger TEXT,
+    signals_json TEXT NOT NULL,
+    realtime_json TEXT
+);
+
+-- 仓位计划（每次后端试算的输入、实时价与结果，永久保留）
+CREATE TABLE IF NOT EXISTS trade_plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    signal_version INTEGER,
+    planner_version TEXT NOT NULL,
+    balance REAL NOT NULL,
+    leverage REAL NOT NULL,
+    margin_pct REAL NOT NULL,
+    decision TEXT NOT NULL,
+    symbol TEXT,
+    direction TEXT,
+    entry_type TEXT,
+    live_price REAL,
+    entry_price REAL,
+    stop_loss REAL,
+    take_profit_1 REAL,
+    take_profit_2 REAL,
+    margin REAL,
+    qty REAL,
+    max_loss REAL,
+    live_prices_json TEXT,
+    result_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trade_plans_created ON trade_plans(created_at);
+CREATE INDEX IF NOT EXISTS idx_trade_plans_symbol ON trade_plans(symbol);
 """
 
 
@@ -293,6 +336,64 @@ class DatabaseManager:
             "klines_1d_deleted": deleted_1d,
             "ai_cache_expired": deleted_cache,
         }
+
+    def save_signal_snapshot(self, result: Dict[str, Any], trigger: str = "") -> None:
+        """保存一次流水线的完整信号（同版本号覆盖）"""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO signal_snapshots
+                    (version, generated_at, trigger, signals_json, realtime_json)
+                VALUES (?, ?, ?, ?, ?)
+            """,
+                (
+                    int(result["version"]),
+                    result["generated_at"],
+                    trigger,
+                    json.dumps(result.get("signals") or {}, ensure_ascii=False, default=_json_default),
+                    json.dumps(result.get("realtime_status") or {}, ensure_ascii=False),
+                ),
+            )
+
+    def insert_trade_plan(self, plan: Dict[str, Any], live_prices: Dict[str, Any]) -> int:
+        """保存一次仓位试算，返回 plan id"""
+        best = plan.get("best") or {}
+        inp = plan["inputs"]
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO trade_plans (
+                    created_at, signal_version, planner_version,
+                    balance, leverage, margin_pct, decision,
+                    symbol, direction, entry_type, live_price, entry_price,
+                    stop_loss, take_profit_1, take_profit_2, margin, qty, max_loss,
+                    live_prices_json, result_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+                (
+                    plan["created_at"],
+                    plan.get("signal_version"),
+                    plan["planner_version"],
+                    inp["balance"],
+                    inp["leverage"],
+                    inp["margin_pct"],
+                    plan["decision"],
+                    best.get("symbol"),
+                    best.get("direction"),
+                    best.get("entry_type"),
+                    best.get("live_price"),
+                    best.get("entry_price"),
+                    best.get("stop_loss"),
+                    best.get("take_profit_1"),
+                    best.get("take_profit_2"),
+                    best.get("margin"),
+                    best.get("qty"),
+                    best.get("max_loss"),
+                    json.dumps(live_prices, ensure_ascii=False),
+                    json.dumps(plan, ensure_ascii=False, default=_json_default),
+                ),
+            )
+            return int(cur.lastrowid)
 
     def get_database_size(self) -> int:
         """返回数据库文件大小（字节）"""

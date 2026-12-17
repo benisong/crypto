@@ -206,7 +206,7 @@ def _build_realtime_block(
     }
 
 
-async def _run_pipeline_async() -> Dict[str, Any]:
+async def _run_pipeline_async(reason: str = "manual") -> Dict[str, Any]:
     # 初始化数据库
     db = DatabaseManager(DB_PATH)
 
@@ -304,6 +304,12 @@ async def _run_pipeline_async() -> Dict[str, Any]:
     # 兼容性：写入 latest_signal.json
     atomic_write_json(LATEST_SIGNAL_FILE, result)
 
+    # 完整信号快照落库（永久保留，供仓位计划/复盘关联）
+    try:
+        db.save_signal_snapshot(result, trigger=reason)
+    except Exception as e:
+        logger.error(f"[快照] 保存失败: {e}")
+
     append_history({
         "version": version,
         "generated_at": result["generated_at"],
@@ -325,7 +331,7 @@ async def _run_pipeline_async() -> Dict[str, Any]:
 def execute_pipeline(reason: str = "manual") -> Dict[str, Any]:
     """在调用线程内执行完整流水线（供后台线程 / 定时任务调用）"""
     try:
-        result = asyncio.run(_run_pipeline_async())
+        result = asyncio.run(_run_pipeline_async(reason))
         if reason == "manual":
             _mark_manual_refresh()
         return result
