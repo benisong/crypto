@@ -16,9 +16,10 @@
 本模块只“附加”页面外壳与 /news/history 只读端点，复用 server:app，不动后端逻辑。
 """
 from typing import Optional
+from urllib.parse import quote
 
-from fastapi import Cookie, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import Cookie, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from server import app  # 复用既有应用，server.py 一行未改
 import auth
@@ -47,7 +48,14 @@ async def news_history(session_id: Optional[str] = Cookie(None)):
 
 
 @app.get("/news", response_class=HTMLResponse)
-async def news_page():
+async def news_page(request: Request, session_id: Optional[str] = Cookie(None)):
+    if not auth.verify_session(session_id):
+        next_path = request.url.path
+        if request.url.query:
+            next_path += "?" + request.url.query
+        return RedirectResponse(
+            "/manage-panel?next=" + quote(next_path, safe="/"), status_code=303
+        )
     return HTMLResponse(NEWS_HTML)
 
 
@@ -396,7 +404,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
       <div class="ic">🔒</div>
       <h2>需要登录</h2>
       <p>数据接口受 2FA 保护。请先在管理面板完成登录 / 初始化后，再回到本页查看数据。</p>
-      <a class="btn" href="/manage-panel">前往管理面板登录</a>
+      <a class="btn" href="/manage-panel?next=/news">前往登录验证</a>
     </div>
   </div>
 
@@ -951,7 +959,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
   }
 
   function setConn(ok,text){ var c=$("conn"); c.className="pill "+(ok?"ok":"err"); c.textContent="● "+text; }
-  function showLogin(){ STATE.authed=false; $("loginOverlay").classList.remove("hidden"); var cs=$("calcSec"); if(cs) cs.classList.add("hidden"); setConn(false,"未登录"); }
+  function showLogin(){ STATE.authed=false; var a=document.querySelector("#loginOverlay a.btn"); if(a) a.href="/manage-panel?next="+encodeURIComponent(location.pathname+location.search); $("loginOverlay").classList.remove("hidden"); var cs=$("calcSec"); if(cs) cs.classList.add("hidden"); setConn(false,"未登录"); }
 
   async function loadData(){
     var res;
