@@ -22,6 +22,9 @@ def test_deploy_script_fails_when_health_check_timeout():
     assert "READY=0" in script
     assert "logs --tail=80" in script
     assert "exit 1" in script
+    assert "LEGACY_DATA_DIR" in script
+    assert "config_has_totp" in script
+    assert "${DATA_DIR}.bak" in script
 
 
 def test_news_page_has_frontend_safety_and_state_helpers():

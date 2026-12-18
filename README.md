@@ -69,8 +69,9 @@ chmod +x deploy.sh
 1. 检查 docker / docker compose
 2. `git fetch --all --prune` + `git reset --hard origin/main`
 3. 创建并 `chmod 700 ${HOME}/crypto-signal-data`
-4. `docker compose up -d --build`
-5. 等待 `/health` 就绪；超时则输出 `docker compose logs --tail=80` 并退出非零
+4. 如果检测到旧版 `./data` 中有已初始化的 `system_config.json`，而 `${HOME}/crypto-signal-data` 没有有效 TOTP 配置，则停止容器、备份当前数据目录并自动迁移旧数据
+5. `docker compose up -d --build`
+6. 等待 `/health` 就绪；超时则输出 `docker compose logs --tail=80` 并退出非零
 
 `.dockerignore` 会排除 `.git`、`data/`、`app.log`、测试与缓存，避免本地数据/密钥进入镜像。
 
