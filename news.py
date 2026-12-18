@@ -220,6 +220,9 @@ NEWS_HTML = r"""<!DOCTYPE html>
   .calchead .t{font-size:15px;font-weight:800;color:#111827}
   .calchead .s{font-size:11.5px;color:var(--dim2);font-weight:600}
   .calcform{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+  .calcactions{display:flex;justify-content:flex-end;margin-top:10px}
+  .calcgo{background:var(--accent);border-color:var(--accent);color:#fff;padding:9px 20px;font-size:13px;font-weight:800;border-radius:10px;box-shadow:0 4px 14px rgba(79,107,255,.25)}
+  .calcgo:hover{background:var(--accent);border-color:var(--accent);color:#fff;box-shadow:0 6px 18px rgba(79,107,255,.3)}
   .fld{display:flex;flex-direction:column;gap:5px}
   .fld>span{font-size:11px;font-weight:700;color:var(--dim)}
   .fld input{padding:9px 11px;border:1px solid var(--line);border-radius:10px;font-size:14px;font-weight:700;
@@ -384,6 +387,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
             <option value="3">3%</option>
           </select></label>
       </div>
+      <div class="calcactions"><button type="button" id="calcGo" class="calcgo">确定计算</button></div>
       <div id="calcMsg" class="calcmsg"></div>
       <div id="calcOut"></div>
       <div class="calcfoot">由后端计算并记录每次试算：用下单时实时价重新校验止损/止盈与盈亏比；1H 过热时改为 EMA21 限价挂单。默认条件：4H ADX ≥ 25、止损距离 2%–4%、盈亏比 ≥ 1.5、单笔亏损 ≤ 余额 5%（可在配置 plan_rules 调整）。金额不含手续费与滑点。</div>
@@ -418,7 +422,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
 <script>
 (function(){
   "use strict";
-  var STATE = { data:null, version:0, authed:false, polling:false, timer:null, mpSymbol:null, mpPeriod:"4h", calcBound:false, staleMin:0, calcTimer:null, calcSeq:0, plan:null, trades:{} };
+  var STATE = { data:null, version:0, authed:false, polling:false, timer:null, mpSymbol:null, mpPeriod:"4h", calcBound:false, staleMin:0, calcSeq:0, plan:null, trades:{} };
 
   function $(id){ return document.getElementById(id); }
   function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g,function(c){
@@ -705,12 +709,16 @@ NEWS_HTML = r"""<!DOCTYPE html>
   function qtyFmt(q){ if(!isFinite(q)) return "—"; if(q>=1000) return q.toFixed(1); if(q>=1) return q.toFixed(3); return q.toPrecision(4); }
   function pctFmt(v){ return (v*100).toFixed(2)+"%"; }
   function bindCalc(){
-    ["calcBal","calcLev","calcPct"].forEach(function(id){ var el=$(id); if(!el) return;
-      el.addEventListener("input", syncLevPick); el.addEventListener("change", syncLevPick);
-      el.addEventListener("input", recomputeCalc); el.addEventListener("change", recomputeCalc); });
+    var lev=$("calcLev");
+    if(lev){
+      lev.addEventListener("input", syncLevPick);
+      lev.addEventListener("change", syncLevPick);
+    }
     document.querySelectorAll(".levpick button").forEach(function(b){
-      b.addEventListener("click", function(){ $("calcLev").value=b.getAttribute("data-lev"); syncLevPick(); recomputeCalc(); });
+      b.addEventListener("click", function(){ $("calcLev").value=b.getAttribute("data-lev"); syncLevPick(); });
     });
+    var go=$("calcGo");
+    if(go) go.addEventListener("click", submitCalc);
   }
   function syncLevPick(){
     var el=$("calcLev"), v=el?parseFloat(el.value):NaN;
@@ -721,27 +729,31 @@ NEWS_HTML = r"""<!DOCTYPE html>
     STATE.data=data; var sec=$("calcSec"); if(!sec) return;
     sec.classList.remove("hidden");
     if(!STATE.calcBound){ bindCalc(); STATE.calcBound=true; syncLevPick(); }
-    recomputeCalc();
+    var msg=$("calcMsg"), out=$("calcOut");
+    if(msg && out && !out.innerHTML){
+      msg.className="calcmsg";
+      msg.textContent="填入账户余额，选择杠杆后点击「确定计算」。";
+    }
   }
 
   // 仓位计算已移到后端：POST /api/plans/compute（现拉实时价、校验止损/止盈、每次试算落库）
-  // 输入变化后防抖 600ms 再请求；只渲染最后一次请求的结果
-  function recomputeCalc(){
+  // 只有点击「确定计算」才请求，不再随输入防抖触发
+  function submitCalc(){
     var out=$("calcOut"), msg=$("calcMsg"), data=STATE.data; if(!out||!msg) return;
     var inp=calcInputs();
     if(!data||!data.signals){ out.innerHTML=""; return; }
     if(!inp.bal||!inp.lev){
-      msg.className="calcmsg";
-      msg.textContent="填入账户余额，选择杠杆后，这里会直接告诉你今天做不做、做哪一单、投多少。";
+      msg.className="calcmsg err";
+      msg.textContent="请先填入有效的账户余额和杠杆倍数。";
       out.innerHTML=""; return;
     }
-    clearTimeout(STATE.calcTimer);
     msg.className="calcmsg"; msg.textContent="⏳ 正在用实时价计算…";
-    STATE.calcTimer=setTimeout(function(){ fetchPlan(inp); }, 600);
+    fetchPlan(inp);
   }
 
   async function fetchPlan(inp){
-    var out=$("calcOut"), msg=$("calcMsg"), seq=++STATE.calcSeq, res, plan;
+    var out=$("calcOut"), msg=$("calcMsg"), seq=++STATE.calcSeq, res, plan, btn=$("calcGo");
+    if(btn) btn.disabled=true;
     try{
       res=await fetch("/api/plans/compute",{method:"POST",credentials:"include",
         headers:{"Content-Type":"application/json"},
@@ -749,8 +761,9 @@ NEWS_HTML = r"""<!DOCTYPE html>
       if(seq!==STATE.calcSeq) return;
       if(res.status===401){ showLogin(); return; }
       plan=await res.json();
-      if(!res.ok){ msg.textContent="⚠ 计算失败："+(plan.detail||("HTTP "+res.status)); out.innerHTML=""; return; }
-    }catch(e){ if(seq===STATE.calcSeq){ msg.textContent="⚠ 计算请求失败，请稍后重试"; out.innerHTML=""; } return; }
+      if(!res.ok){ msg.className="calcmsg err"; msg.textContent="⚠ 计算失败："+(plan.detail||("HTTP "+res.status)); out.innerHTML=""; return; }
+    }catch(e){ if(seq===STATE.calcSeq){ msg.className="calcmsg err"; msg.textContent="⚠ 计算请求失败，请稍后重试"; out.innerHTML=""; } return; }
+    finally{ if(btn && seq===STATE.calcSeq) btn.disabled=false; }
     renderPlan(plan, inp);
   }
 
