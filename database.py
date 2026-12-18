@@ -12,7 +12,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def _json_default(o):
@@ -20,6 +20,15 @@ def _json_default(o):
     if hasattr(o, "item"):
         return o.item()
     raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
+
+
+def _json_dumps(obj: Any, **kwargs) -> str:
+    from json_utils import sanitize_json
+
+    kwargs.setdefault("ensure_ascii", False)
+    kwargs.setdefault("default", _json_default)
+    kwargs["allow_nan"] = False
+    return json.dumps(sanitize_json(obj), **kwargs)
 
 SCHEMA_SQL = """
 -- 元数据表（追踪 schema 版本）
@@ -49,7 +58,7 @@ CREATE TABLE IF NOT EXISTS klines_30m (
 CREATE INDEX IF NOT EXISTS idx_klines_30m_symbol_time
     ON klines_30m(symbol, open_time DESC);
 
--- 1 日 K 线表（长期趋势，保留 90 天）
+-- 1 日 K 线表（长期趋势，保留 1095 天）
 CREATE TABLE IF NOT EXISTS klines_1d (
     symbol TEXT NOT NULL,
     open_time INTEGER NOT NULL,
@@ -97,7 +106,8 @@ CREATE TABLE IF NOT EXISTS signal_snapshots (
     generated_at TEXT NOT NULL,
     trigger TEXT,
     signals_json TEXT NOT NULL,
-    realtime_json TEXT
+    realtime_json TEXT,
+    result_json TEXT
 );
 
 -- 仓位计划（每次后端试算的输入、实时价与结果，永久保留）
@@ -157,23 +167,45 @@ CREATE TABLE IF NOT EXISTS trade_events (
 """
 
 
-class DatabaseManager:
-    """单例数据库管理器，线程安全"""
+def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return any(row["name"] == column for row in rows)
 
-    _instance = None
+
+def _migrate_v4(conn: sqlite3.Connection):
+    if not _column_exists(conn, "signal_snapshots", "result_json"):
+        conn.execute("ALTER TABLE signal_snapshots ADD COLUMN result_json TEXT")
+
+
+MIGRATIONS = [
+    (4, _migrate_v4),
+]
+
+
+class DatabaseManager:
+    """按数据库路径隔离的数据库管理器，线程安全"""
+
+    _instances: Dict[Path, "DatabaseManager"] = {}
     _lock = threading.Lock()
 
     def __new__(cls, db_path: Path):
-        if cls._instance is None:
-            with cls._lock:
-                if cls._instance is None:
-                    cls._instance = super().__new__(cls)
-        return cls._instance
+        key = Path(db_path).resolve()
+        instance = cls._instances.get(key)
+        if instance is not None:
+            return instance
+        with cls._lock:
+            instance = cls._instances.get(key)
+            if instance is None:
+                instance = super().__new__(cls)
+                instance._initialized = False
+                cls._instances[key] = instance
+        return instance
 
     def __init__(self, db_path: Path):
-        if hasattr(self, "_initialized"):
+        if getattr(self, "_initialized", False):
             return
-        self.db_path = db_path
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._initialized = True
         self._ensure_tables()
@@ -202,11 +234,40 @@ class DatabaseManager:
             conn.rollback()
             raise
 
+    def close(self):
+        """释放当前线程的连接"""
+        conn = getattr(self._local, "connection", None)
+        if conn is not None:
+            conn.close()
+            del self._local.connection
+
+    @contextmanager
+    def immediate_transaction(self):
+        """BEGIN IMMEDIATE 事务：用于需要串行化的写操作（如事件序号分配）"""
+        conn = self.conn
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
     def _ensure_tables(self):
-        """确保所有表存在"""
+        """确保所有表存在并应用版本化迁移"""
         with self.transaction() as conn:
             conn.executescript(SCHEMA_SQL)
-            # 记录 schema 版本
+
+            row = conn.execute(
+                "SELECT value FROM metadata WHERE key = ?", ("db_version",)
+            ).fetchone()
+            current_version = int(row["value"]) if row else 0
+
+            for version, migration in MIGRATIONS:
+                if version > current_version:
+                    migration(conn)
+                    current_version = version
+
             now = datetime.now(timezone.utc).isoformat()
             conn.execute(
                 """
@@ -333,10 +394,10 @@ class DatabaseManager:
         return [dict(row) for row in cursor.fetchall()]
 
     def cleanup_expired_data(self) -> Dict[str, int]:
-        """清理过期数据（30m: 30天，1d: 90天，AI缓存: 过期）"""
+        """清理过期数据（30m: 30天，1d: 1095天，AI缓存: 过期）"""
         now = datetime.now(timezone.utc)
         cutoff_30d = int((now - timedelta(days=30)).timestamp() * 1000)
-        cutoff_90d = int((now - timedelta(days=90)).timestamp() * 1000)
+        cutoff_1095d = int((now - timedelta(days=1095)).timestamp() * 1000)
         now_iso = now.isoformat()
 
         with self.transaction() as conn:
@@ -345,7 +406,7 @@ class DatabaseManager:
             cursor.execute("DELETE FROM klines_30m WHERE open_time < ?", (cutoff_30d,))
             deleted_30m = cursor.rowcount
 
-            cursor.execute("DELETE FROM klines_1d WHERE open_time < ?", (cutoff_90d,))
+            cursor.execute("DELETE FROM klines_1d WHERE open_time < ?", (cutoff_1095d,))
             deleted_1d = cursor.rowcount
 
             cursor.execute("DELETE FROM ai_cache WHERE expires_at < ?", (now_iso,))
@@ -365,21 +426,28 @@ class DatabaseManager:
             "ai_cache_expired": deleted_cache,
         }
 
+    def get_max_signal_version(self) -> int:
+        row = self.conn.execute(
+            "SELECT COALESCE(MAX(version), 0) AS v FROM signal_snapshots"
+        ).fetchone()
+        return int(row["v"]) if row else 0
+
     def save_signal_snapshot(self, result: Dict[str, Any], trigger: str = "") -> None:
         """保存一次流水线的完整信号（同版本号覆盖）"""
         with self.transaction() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO signal_snapshots
-                    (version, generated_at, trigger, signals_json, realtime_json)
-                VALUES (?, ?, ?, ?, ?)
+                    (version, generated_at, trigger, signals_json, realtime_json, result_json)
+                VALUES (?, ?, ?, ?, ?, ?)
             """,
                 (
                     int(result["version"]),
                     result["generated_at"],
                     trigger,
-                    json.dumps(result.get("signals") or {}, ensure_ascii=False, default=_json_default),
-                    json.dumps(result.get("realtime_status") or {}, ensure_ascii=False),
+                    _json_dumps(result.get("signals") or {}),
+                    _json_dumps(result.get("realtime_status") or {}),
+                    _json_dumps(result),
                 ),
             )
 
@@ -417,11 +485,20 @@ class DatabaseManager:
                     best.get("margin"),
                     best.get("qty"),
                     best.get("max_loss"),
-                    json.dumps(live_prices, ensure_ascii=False),
-                    json.dumps(plan, ensure_ascii=False, default=_json_default),
+                    _json_dumps(live_prices),
+                    _json_dumps(plan),
                 ),
             )
-            return int(cur.lastrowid)
+            plan_id = int(cur.lastrowid)
+            plan_with_id = {**plan, "plan_id": plan_id}
+            conn.execute(
+                "UPDATE trade_plans SET result_json = ? WHERE id = ?",
+                (
+                    _json_dumps(plan_with_id),
+                    plan_id,
+                ),
+            )
+            return plan_id
 
     # ---------- 实盘交易 ----------
 
@@ -448,14 +525,14 @@ class DatabaseManager:
                     created_at, updated_at, state_json, deviation_json, note)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-                (plan_id, symbol, direction, leverage, state["status"],
-                 json.dumps(planned, ensure_ascii=False), now, now,
-                 json.dumps(state, ensure_ascii=False), json.dumps(dev, ensure_ascii=False), note),
+                (                 plan_id, symbol, direction, leverage, state["status"],
+                 _json_dumps(planned), now, now,
+                 _json_dumps(state), _json_dumps(dev), note),
             )
             trade_id = int(cur.lastrowid)
             conn.execute(
                 "INSERT INTO trade_events (trade_id, seq, type, event_json, created_at) VALUES (?, 1, ?, ?, ?)",
-                (trade_id, first_event["type"], json.dumps(first_event, ensure_ascii=False), now),
+                (trade_id, first_event["type"], _json_dumps(first_event), now),
             )
             return trade_id
 
@@ -463,18 +540,17 @@ class DatabaseManager:
         self, trade_id: int, event: Dict[str, Any], state: Dict[str, Any],
         dev: Dict[str, Any], now: str,
     ) -> int:
-        with self.transaction() as conn:
+        with self.immediate_transaction() as conn:
             seq = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) + 1 FROM trade_events WHERE trade_id = ?", (trade_id,)
             ).fetchone()[0]
             conn.execute(
                 "INSERT INTO trade_events (trade_id, seq, type, event_json, created_at) VALUES (?, ?, ?, ?, ?)",
-                (trade_id, seq, event["type"], json.dumps(event, ensure_ascii=False), now),
+                (trade_id, seq, event["type"], _json_dumps(event), now),
             )
             conn.execute(
                 "UPDATE trades SET status = ?, updated_at = ?, state_json = ?, deviation_json = ? WHERE id = ?",
-                (state["status"], now, json.dumps(state, ensure_ascii=False),
-                 json.dumps(dev, ensure_ascii=False), trade_id),
+                (state["status"], now, _json_dumps(state), _json_dumps(dev), trade_id),
             )
             return int(seq)
 
@@ -523,7 +599,7 @@ class DatabaseManager:
                     symbol,
                     period,
                     date_range_hash,
-                    json.dumps(analysis, ensure_ascii=False),
+                    _json_dumps(analysis),
                     now.isoformat(),
                     expires_at.isoformat(),
                 ),
@@ -566,7 +642,7 @@ class DatabaseManager:
                 (
                     report_date,
                     datetime.now(timezone.utc).isoformat(),
-                    json.dumps(report, ensure_ascii=False),
+                    _json_dumps(report),
                     report.get("market_sentiment_label"),
                     report.get("fear_greed_index"),
                 ),

@@ -3,13 +3,16 @@ FastAPI 网关
 """
 import json
 import logging
+import math
 import os
 import re
 import threading
+from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from fastapi import Cookie, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
@@ -18,6 +21,7 @@ from pydantic import BaseModel
 import auth
 import storage
 from netutil import make_async_client
+from pipeline.position_planner import DEFAULT_RULES, merge_rules
 from pipeline.runner import (
     LATEST_SIGNAL_FILE,
     execute_pipeline,
@@ -28,20 +32,26 @@ from pipeline.runner import (
 from pipeline.scheduler import shutdown_scheduler, start_scheduler
 
 
+# 初始化存储
+storage.init_storage()
+
+LOG_FILE = storage.DATA_DIR / "app.log"
+
 # 配置日志
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     handlers=[
-        logging.FileHandler("app.log", encoding="utf-8"),
+        RotatingFileHandler(
+            str(LOG_FILE),
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        ),
         logging.StreamHandler(),
     ],
 )
 logger = logging.getLogger(__name__)
-
-
-# 初始化存储
-storage.init_storage()
 
 
 @asynccontextmanager
@@ -53,7 +63,7 @@ async def lifespan(app: FastAPI):
         shutdown_scheduler()
 
 
-app = FastAPI(title="Crypto Signal Backend", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Crypto Signal Backend", version="v3.0sp", lifespan=lifespan)
 
 
 # ============ 请求模型 ============
@@ -69,12 +79,76 @@ class ConfigUpdateRequest(BaseModel):
     max_funding_rate_pct: Optional[float] = None
     custom_rss_feeds: Optional[list[dict]] = None
     market_fallback_exchanges: Optional[list[str]] = None
+    plan_rules: Optional[dict] = None
 
 
 class TestLLMRequest(BaseModel):
-    base_url: str
-    api_key: str
-    model: str
+    base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    model: Optional[str] = None
+
+
+ADMIN_CONFIG_FIELDS = (
+    "llm_base_url",
+    "llm_model",
+    "enable_ai",
+    "symbols",
+    "atr_sl_multiplier",
+    "atr_tp_multiplier",
+    "max_funding_rate_pct",
+    "custom_rss_feeds",
+    "market_fallback_exchanges",
+    "plan_rules",
+)
+
+
+def serialize_admin_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    """管理接口返回的安全配置字段（不含 TOTP/session 密钥）"""
+    result: Dict[str, Any] = {
+        key: config.get(key) for key in ADMIN_CONFIG_FIELDS if key != "plan_rules"
+    }
+    api_key = config.get("llm_api_key") or ""
+    result["llm_api_key"] = storage.mask_api_key(api_key) if api_key else ""
+    result["plan_rules"] = merge_rules(config.get("plan_rules") or {})
+    return result
+
+
+def validate_plan_rules(raw: Any) -> Dict[str, float]:
+    """校验 plan_rules 覆盖项，返回仅包含显式传入字段的字典"""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="plan_rules 必须是对象")
+    validated: Dict[str, float] = {}
+    for key, value in raw.items():
+        if key not in DEFAULT_RULES:
+            raise HTTPException(status_code=400, detail=f"未知 plan_rules 字段: {key}")
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"plan_rules.{key} 必须是数字")
+        if not math.isfinite(number):
+            raise HTTPException(status_code=400, detail=f"plan_rules.{key} 必须是有限数字")
+        validated[key] = number
+
+    merged = merge_rules(validated)
+    if merged["min_adx"] < 0:
+        raise HTTPException(status_code=400, detail="min_adx 不能小于 0")
+    if merged["min_sl_dist_pct"] <= 0 or merged["max_sl_dist_pct"] <= 0:
+        raise HTTPException(status_code=400, detail="止损距离阈值必须大于 0")
+    if merged["min_sl_dist_pct"] >= merged["max_sl_dist_pct"]:
+        raise HTTPException(status_code=400, detail="min_sl_dist_pct 必须小于 max_sl_dist_pct")
+    if merged["min_rr"] <= 0:
+        raise HTTPException(status_code=400, detail="min_rr 必须大于 0")
+    if not (0 < merged["max_loss_pct"] <= 100):
+        raise HTTPException(status_code=400, detail="max_loss_pct 必须在 (0, 100] 范围内")
+    if not (0 < merged["default_margin_pct"] <= 100):
+        raise HTTPException(status_code=400, detail="default_margin_pct 必须在 (0, 100] 范围内")
+    if not (0 < merged["min_margin_pct"] <= 100):
+        raise HTTPException(status_code=400, detail="min_margin_pct 必须在 (0, 100] 范围内")
+    if merged["stale_minutes"] <= 0:
+        raise HTTPException(status_code=400, detail="stale_minutes 必须大于 0")
+    return validated
 
 
 # ============ 2FA 初始化与鉴权 ============
@@ -151,7 +225,8 @@ async def setup_2fa(request: Request, response: Response, data: auth.SetupReques
         value=session_id,
         max_age=30 * 24 * 3600,  # 30 天
         httponly=True,
-        samesite="lax"
+        samesite="lax",
+        secure=True,
     )
 
     return {"success": True, "message": "初始化成功"}
@@ -184,7 +259,8 @@ async def login(request: Request, response: Response, data: auth.LoginRequest):
         value=session_id,
         max_age=30 * 24 * 3600,
         httponly=True,
-        samesite="lax"
+        samesite="lax",
+        secure=True,
     )
 
     logger.info(f"登录成功: {client_ip}")
@@ -222,13 +298,7 @@ async def get_admin_config(request: Request, session_id: Optional[str] = Cookie(
         raise HTTPException(status_code=401, detail="未登录")
 
     config = storage.load_config()
-
-    # 脱敏处理
-    masked_config = config.copy()
-    if masked_config.get("llm_api_key"):
-        masked_config["llm_api_key"] = storage.mask_api_key(masked_config["llm_api_key"])
-
-    return masked_config
+    return serialize_admin_config(config)
 
 
 @app.post("/api/admin/config")
@@ -241,34 +311,36 @@ async def update_admin_config(
     if not auth.verify_session(session_id):
         raise HTTPException(status_code=401, detail="未登录")
 
-    config = storage.load_config()
+    updates: Dict[str, Any] = {}
 
-    # 更新字段（排除 API Key 脱敏情况）
+    # 更新字段（排除空值/脱敏 API Key）
     if config_data.llm_base_url is not None:
-        config["llm_base_url"] = config_data.llm_base_url
-    if config_data.llm_api_key is not None and "*" not in config_data.llm_api_key:
-        config["llm_api_key"] = config_data.llm_api_key
+        updates["llm_base_url"] = config_data.llm_base_url
+    if config_data.llm_api_key and "*" not in config_data.llm_api_key:
+        updates["llm_api_key"] = config_data.llm_api_key
     if config_data.llm_model is not None:
-        config["llm_model"] = config_data.llm_model
+        updates["llm_model"] = config_data.llm_model
     if config_data.enable_ai is not None:
-        config["enable_ai"] = config_data.enable_ai
+        updates["enable_ai"] = config_data.enable_ai
     if config_data.symbols is not None:
-        config["symbols"] = config_data.symbols
+        updates["symbols"] = config_data.symbols
     if config_data.atr_sl_multiplier is not None:
-        config["atr_sl_multiplier"] = config_data.atr_sl_multiplier
+        updates["atr_sl_multiplier"] = config_data.atr_sl_multiplier
     if config_data.atr_tp_multiplier is not None:
-        config["atr_tp_multiplier"] = config_data.atr_tp_multiplier
+        updates["atr_tp_multiplier"] = config_data.atr_tp_multiplier
     if config_data.max_funding_rate_pct is not None:
-        config["max_funding_rate_pct"] = config_data.max_funding_rate_pct
+        updates["max_funding_rate_pct"] = config_data.max_funding_rate_pct
     if config_data.custom_rss_feeds is not None:
-        config["custom_rss_feeds"] = config_data.custom_rss_feeds
+        updates["custom_rss_feeds"] = config_data.custom_rss_feeds
     if config_data.market_fallback_exchanges is not None:
-        config["market_fallback_exchanges"] = config_data.market_fallback_exchanges
+        updates["market_fallback_exchanges"] = config_data.market_fallback_exchanges
+    if config_data.plan_rules is not None:
+        updates["plan_rules"] = validate_plan_rules(config_data.plan_rules)
 
-    storage.save_config(config)
+    storage.update_config(updates)
     logger.info("配置已更新")
 
-    return {"success": True, "config": config}
+    return {"success": True}
 
 
 @app.post("/api/admin/test-llm")
@@ -283,16 +355,30 @@ async def test_llm(
 
     import httpx
 
-    url = f"{test_data.base_url.rstrip('/')}/chat/completions"
+    stored = storage.load_config()
+    api_key = (test_data.api_key or "").strip()
+    if not api_key or "*" in api_key:
+        api_key = stored.get("llm_api_key") or ""
+    base_url = (test_data.base_url or "").strip() or (stored.get("llm_base_url") or "")
+    model = (test_data.model or "").strip() or (stored.get("llm_model") or "")
+
+    if not base_url.startswith(("http://", "https://")):
+        return {"success": False, "error": "Base URL 必须以 http:// 或 https:// 开头"}
+    if not api_key:
+        return {"success": False, "error": "LLM API Key 未配置"}
+    if not model:
+        return {"success": False, "error": "模型名称未配置"}
+
+    url = f"{base_url.rstrip('/')}/chat/completions"
 
     payload = {
-        "model": test_data.model,
+        "model": model,
         "messages": [{"role": "user", "content": "Hello, please respond with 'OK'."}],
         "max_tokens": 10
     }
 
     headers = {
-        "Authorization": f"Bearer {test_data.api_key}",
+        "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json"
     }
 
@@ -320,12 +406,11 @@ async def get_logs(request: Request, session_id: Optional[str] = Cookie(None)):
     if not auth.verify_session(session_id):
         raise HTTPException(status_code=401, detail="未登录")
 
-    log_file = Path("app.log")
-    if not log_file.exists():
+    if not LOG_FILE.exists():
         return {"logs": []}
 
-    with open(log_file, "r", encoding="utf-8") as f:
-        lines = f.readlines()[-50:]
+    with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+        lines = list(deque(f, maxlen=50))
 
     return {"logs": lines}
 
@@ -372,10 +457,11 @@ async def refresh_signals(request: Request, session_id: Optional[str] = Cookie(N
     started, why = try_start("manual")
     if not started:
         raise HTTPException(status_code=409, detail=why)
+    owner = pipeline_state.get("owner")
 
     def run_in_background():
         try:
-            execute_pipeline(reason="manual")
+            execute_pipeline(reason="manual", owner=owner)
         except Exception as e:
             logger.error(f"后台流水线失败: {e}")
 
@@ -390,14 +476,20 @@ async def signal_status(request: Request, session_id: Optional[str] = Cookie(Non
     if not auth.verify_session(session_id):
         raise HTTPException(status_code=401, detail="未登录")
 
+    version = read_latest_version()
     return {
         "is_running": pipeline_state["is_running"],
         "current_step": pipeline_state["current_step"],
-        "version": read_latest_version(),
+        "version": version,
+        "latest_version": version,
+        "last_error": pipeline_state.get("last_error"),
     }
 
 
 # ============ 2.0 新增 API：多周期数据查询 ============
+
+SUPPORTED_PERIODS = ("1h", "4h", "1d", "7d", "30d")
+
 
 @app.get("/api/signals/periods")
 async def get_multi_period_signals(
@@ -413,6 +505,15 @@ async def get_multi_period_signals(
     if not auth.verify_session(session_id):
         raise HTTPException(status_code=401, detail="未登录")
 
+    symbol = symbol.strip()
+    if not symbol:
+        raise HTTPException(status_code=400, detail="symbol 不能为空")
+    if period not in SUPPORTED_PERIODS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的周期: {period}（支持: {', '.join(SUPPORTED_PERIODS)}）",
+        )
+
     try:
         from database import DatabaseManager
         from pipeline.kline_aggregator import KlineAggregator
@@ -422,17 +523,50 @@ async def get_multi_period_signals(
         aggregator = KlineAggregator(db)
 
         ohlcv = aggregator.get_multi_period_ohlcv(symbol, period, bars=120)
-        trend = aggregator.calculate_trend_indicators(ohlcv)
+        source = "db"
+        data_status = "ok"
+        warning = ""
+
+        if not ohlcv and period in ("1d", "7d", "30d"):
+            ohlcv = aggregator.get_fallback_ohlcv_from_30m(symbol, period, bars=120)
+            if ohlcv:
+                source = "30m_derived"
+                data_status = "partial"
+                warning = "历史 1D 数据为空，已用最近 30 天 30m 数据临时聚合"
+            else:
+                source = "none"
+
+        if not ohlcv:
+            data_status = "no_data"
+            warning = "暂无历史数据"
+            trend = {}
+        else:
+            trend = aggregator.calculate_trend_indicators(ohlcv)
+            if len(ohlcv) < 120:
+                if data_status == "ok":
+                    data_status = "partial"
+                note = f"历史数据仅 {len(ohlcv)} 根（目标 120 根）"
+                if len(ohlcv) < 20:
+                    note += "，MA20 不可用"
+                warning = f"{warning}；{note}" if warning else note
 
         return {
             "symbol": symbol,
             "period": period,
             "ohlcv": ohlcv,
             "indicators": trend,
+            "data_status": data_status,
+            "bars_count": len(ohlcv),
+            "warning": warning,
+            "source": source,
         }
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        logger.error(f"[多周期查询] 失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(f"[多周期查询] 失败: {e}")
+        raise HTTPException(status_code=500, detail="多周期查询失败")
 
 
 class AIAnalysisRequest(BaseModel):
@@ -447,47 +581,103 @@ async def trigger_ai_analysis(
     session_id: Optional[str] = Cookie(None)
 ):
     """
-    按需触发 AI 深度分析（带 1 小时缓存）
+    按需触发 AI 深度分析（与主流水线对齐，无缓存）
     """
     if not auth.verify_session(session_id):
         raise HTTPException(status_code=401, detail="未登录")
 
+    symbol = (analysis_req.symbol or "").strip().upper()
+    period = analysis_req.period
+    if not symbol:
+        raise HTTPException(status_code=400, detail="symbol 不能为空")
+    configured_symbols = storage.get_config_value("symbols", [])
+    if symbol not in configured_symbols:
+        raise HTTPException(status_code=400, detail=f"symbol 不在配置的 symbols 中: {symbol}")
+    if period not in SUPPORTED_PERIODS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的周期: {period}（支持: {', '.join(SUPPORTED_PERIODS)}）",
+        )
+
     try:
         from database import DatabaseManager
         from pipeline.ai_cache_manager import AICacheManager
+        from pipeline.collectors import (
+            collect_intelligence,
+            fetch_fear_greed_index,
+            fetch_realtime_tickers,
+        )
+        from pipeline.freshness import check_kline_freshness
         from pipeline.kline_aggregator import KlineAggregator
-        from pipeline.strategy_4h1h import Strategy4H1H
-        from pipeline.collectors import collect_intelligence, fetch_fear_greed_index
+        from pipeline.realtime import build_realtime_block, latest_closed_30m_close
         from pipeline.runner import DB_PATH
+        from pipeline.strategy_4h1h import Strategy4H1H
 
         db = DatabaseManager(DB_PATH)
+        fresh, stale_reason = check_kline_freshness(db, symbol)
+        if not fresh:
+            return {
+                "symbol": symbol,
+                "period": period,
+                "signal": {
+                    "symbol": symbol,
+                    "status": "stale_data",
+                    "error": stale_reason or "K线数据过期，暂不给出策略",
+                },
+                "ai_analysis": None,
+            }
+
+        tickers = await fetch_realtime_tickers([symbol])
+        realtime_info = tickers.get(symbol) or {}
+        if not realtime_info.get("success"):
+            return {
+                "symbol": symbol,
+                "period": period,
+                "signal": {
+                    "symbol": symbol,
+                    "status": "no_realtime",
+                    "error": "实时价拉取失败，暂不给出策略",
+                },
+                "ai_analysis": None,
+            }
+
         aggregator = KlineAggregator(db)
         strategy = Strategy4H1H(aggregator)
-
-        # 计算信号
         atr_sl = float(storage.get_config_value("atr_sl_multiplier", 1.5))
         atr_tp = float(storage.get_config_value("atr_tp_multiplier", 3.0))
-        signal = strategy.generate_signal(analysis_req.symbol, atr_sl, atr_tp)
+        signal = strategy.generate_signal(symbol, atr_sl, atr_tp)
+        if "error" in signal:
+            return {
+                "symbol": symbol,
+                "period": period,
+                "signal": signal,
+                "ai_analysis": None,
+            }
+        signal["data_source"] = "db"
+        signal["realtime"] = build_realtime_block(
+            realtime_info, signal, latest_closed_30m_close(db, symbol)
+        )
 
-        # 获取情报
         intelligence = await collect_intelligence()
         fear_greed = await fetch_fear_greed_index()
-
-        # AI 分析（带缓存）
         cache_manager = AICacheManager(db)
-        analysis = await cache_manager.get_or_generate_ai_analysis(
-            analysis_req.symbol, analysis_req.period, intelligence, fear_greed, signal
+        analysis = await cache_manager.analyze_symbol(
+            symbol, period, intelligence, fear_greed, signal
         )
 
         return {
-            "symbol": analysis_req.symbol,
-            "period": analysis_req.period,
+            "symbol": symbol,
+            "period": period,
             "signal": signal,
             "ai_analysis": analysis,
         }
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        logger.error(f"[AI 分析] 失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(f"[AI 分析] 失败: {e}")
+        raise HTTPException(status_code=500, detail="AI 分析失败")
 
 
 @app.get("/api/morning-report")
@@ -505,21 +695,27 @@ async def get_morning_report(
     try:
         from database import DatabaseManager
         from pipeline.runner import DB_PATH
-        from datetime import datetime, timezone
 
-        if not date:
+        if date:
+            try:
+                datetime.strptime(date, "%Y-%m-%d")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="date 格式必须为 YYYY-MM-DD")
+        else:
             date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
         db = DatabaseManager(DB_PATH)
         report = db.get_morning_report(date)
 
         if not report:
-            return {"error": "Report not found", "date": date}
+            raise HTTPException(status_code=404, detail=f"Report not found: {date}")
 
         return report
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"[早报查询] 失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(f"[早报查询] 失败: {e}")
+        raise HTTPException(status_code=500, detail="早报查询失败")
 
 
 @app.get("/api/signals")
@@ -620,8 +816,13 @@ def _planned_from_plan(db, plan_id: int, symbol: str) -> dict:
         if c and c.get("symbol") == symbol:
             keys = ("entry_type", "entry_price", "stop_loss", "take_profit_1",
                     "take_profit_2", "qty", "margin", "max_loss", "live_price")
-            return {k: c.get(k) for k in keys}
-    return {}
+            planned = {k: c.get(k) for k in keys}
+            planned["direction"] = c.get("direction")
+            return planned
+    raise HTTPException(
+        status_code=400,
+        detail=f"计划 #{plan_id} 中不包含币种 {symbol}",
+    )
 
 
 def _ledger_db():
@@ -641,8 +842,24 @@ async def create_trade(req: TradeCreate, session_id: Optional[str] = Cookie(None
         raise HTTPException(status_code=401, detail="未登录")
     from pipeline.trade_ledger import LedgerError, apply_events, deviation, validate_event
 
+    symbol = (req.symbol or "").strip().upper()
+    if not symbol:
+        raise HTTPException(status_code=400, detail="symbol 不能为空")
+    if req.leverage is not None and not (0 < req.leverage <= 200):
+        raise HTTPException(status_code=400, detail="leverage 必须在 (0, 200] 范围内")
+    if req.note is not None and len(req.note) > 500:
+        raise HTTPException(status_code=400, detail="note 不能超过 500 字符")
+
     db = _ledger_db()
-    planned = _planned_from_plan(db, req.plan_id, req.symbol) if req.plan_id else {}
+    planned = _planned_from_plan(db, req.plan_id, symbol) if req.plan_id else {}
+    if req.plan_id:
+        plan_direction = planned.get("direction")
+        expected = "long" if plan_direction == "bullish" else "short" if plan_direction == "bearish" else None
+        if expected and req.direction != expected:
+            raise HTTPException(
+                status_code=400,
+                detail=f"交易方向 {req.direction} 与计划方向 {plan_direction} 不一致",
+            )
     now = _now_z()
     try:
         ev = validate_event({**req.open, "type": "open", "ts": req.open.get("ts") or now}, None)
@@ -651,7 +868,7 @@ async def create_trade(req: TradeCreate, session_id: Optional[str] = Cookie(None
         raise HTTPException(status_code=400, detail=str(e))
     dev = deviation(req.direction, planned, state)
     trade_id = db.create_trade(
-        req.plan_id, req.symbol, req.direction, req.leverage, req.note, planned, ev, state, dev, now
+        req.plan_id, symbol, req.direction, req.leverage, req.note, planned, ev, state, dev, now
     )
     return db.get_trade(trade_id)
 
@@ -1076,6 +1293,51 @@ def get_manage_page() -> str:
         </div>
 
         <div class="card">
+            <h2>🎯 仓位规则配置</h2>
+            <div class="row">
+                <div>
+                    <label>最小 ADX</label>
+                    <input id="pr_min_adx" type="number" step="0.1">
+                </div>
+                <div>
+                    <label>最小盈亏比</label>
+                    <input id="pr_min_rr" type="number" step="0.1">
+                </div>
+            </div>
+            <div class="row">
+                <div>
+                    <label>最小止损距离 (%)</label>
+                    <input id="pr_min_sl_dist_pct" type="number" step="0.1">
+                </div>
+                <div>
+                    <label>最大止损距离 (%)</label>
+                    <input id="pr_max_sl_dist_pct" type="number" step="0.1">
+                </div>
+            </div>
+            <div class="row">
+                <div>
+                    <label>单笔最大亏损占余额 (%)</label>
+                    <input id="pr_max_loss_pct" type="number" step="0.1">
+                </div>
+                <div>
+                    <label>默认单笔占比 (%)</label>
+                    <input id="pr_default_margin_pct" type="number" step="0.1">
+                </div>
+            </div>
+            <div class="row">
+                <div>
+                    <label>最小单笔占比 (%)</label>
+                    <input id="pr_min_margin_pct" type="number" step="0.1">
+                </div>
+                <div>
+                    <label>信号过期时间 (分钟)</label>
+                    <input id="pr_stale_minutes" type="number" step="1">
+                </div>
+            </div>
+            <button onclick="saveConfig()">保存配置</button>
+        </div>
+
+        <div class="card">
             <h2>📰 自定义 RSS 源</h2>
             <label>RSS URL（每行一个）</label>
             <textarea id="custom_rss_feeds" rows="4" placeholder="https://example.com/rss"></textarea>
@@ -1115,7 +1377,9 @@ def get_manage_page() -> str:
                 const config = await res.json();
 
                 document.getElementById('llm_base_url').value = config.llm_base_url || '';
-                document.getElementById('llm_api_key').value = config.llm_api_key || '';
+                const keyInput = document.getElementById('llm_api_key');
+                keyInput.value = '';
+                keyInput.placeholder = config.llm_api_key ? '已配置（留空保持不变）' : 'sk-...';
                 document.getElementById('llm_model').value = config.llm_model || '';
                 document.getElementById('enable_ai').checked = config.enable_ai !== false;
                 document.getElementById('symbols').value = (config.symbols || []).join(', ');
@@ -1123,6 +1387,16 @@ def get_manage_page() -> str:
                 document.getElementById('atr_tp_multiplier').value = config.atr_tp_multiplier || 3.0;
                 document.getElementById('max_funding_rate_pct').value = config.max_funding_rate_pct || 0.05;
                 document.getElementById('market_fallback_exchanges').value = (config.market_fallback_exchanges || []).join(', ');
+
+                const rules = config.plan_rules || {};
+                document.getElementById('pr_min_adx').value = rules.min_adx ?? 25;
+                document.getElementById('pr_min_rr').value = rules.min_rr ?? 1.5;
+                document.getElementById('pr_min_sl_dist_pct').value = rules.min_sl_dist_pct ?? 2;
+                document.getElementById('pr_max_sl_dist_pct').value = rules.max_sl_dist_pct ?? 4;
+                document.getElementById('pr_max_loss_pct').value = rules.max_loss_pct ?? 5;
+                document.getElementById('pr_default_margin_pct').value = rules.default_margin_pct ?? 3;
+                document.getElementById('pr_min_margin_pct').value = rules.min_margin_pct ?? 1;
+                document.getElementById('pr_stale_minutes').value = rules.stale_minutes ?? 150;
 
                 // 自定义 RSS
                 const feeds = config.custom_rss_feeds || [];
@@ -1138,9 +1412,24 @@ def get_manage_page() -> str:
             const rssUrls = document.getElementById('custom_rss_feeds').value.split('\\n').map(s => s.trim()).filter(s => s);
             const customFeeds = rssUrls.map(url => ({ url, tag: '[CUSTOM]' }));
 
+            const ruleIds = {
+                min_adx: 'pr_min_adx',
+                min_rr: 'pr_min_rr',
+                min_sl_dist_pct: 'pr_min_sl_dist_pct',
+                max_sl_dist_pct: 'pr_max_sl_dist_pct',
+                max_loss_pct: 'pr_max_loss_pct',
+                default_margin_pct: 'pr_default_margin_pct',
+                min_margin_pct: 'pr_min_margin_pct',
+                stale_minutes: 'pr_stale_minutes'
+            };
+            const planRules = {};
+            Object.keys(ruleIds).forEach(function(key) {
+                const v = parseFloat(document.getElementById(ruleIds[key]).value);
+                if (isFinite(v)) planRules[key] = v;
+            });
+
             const payload = {
                 llm_base_url: document.getElementById('llm_base_url').value,
-                llm_api_key: document.getElementById('llm_api_key').value,
                 llm_model: document.getElementById('llm_model').value,
                 enable_ai: document.getElementById('enable_ai').checked,
                 symbols: symbols,
@@ -1148,9 +1437,12 @@ def get_manage_page() -> str:
                 atr_tp_multiplier: parseFloat(document.getElementById('atr_tp_multiplier').value),
                 max_funding_rate_pct: parseFloat(document.getElementById('max_funding_rate_pct').value),
                 custom_rss_feeds: customFeeds,
+                plan_rules: planRules,
                 market_fallback_exchanges: document.getElementById('market_fallback_exchanges').value
                     .split(',').map(s => s.trim()).filter(s => s)
             };
+            const keyVal = document.getElementById('llm_api_key').value.trim();
+            if (keyVal) payload.llm_api_key = keyVal;
 
             try {
                 const res = await fetch('/api/admin/config', {
@@ -1161,8 +1453,10 @@ def get_manage_page() -> str:
 
                 if (res.ok) {
                     alert('配置已保存');
+                    loadConfig();
                 } else {
-                    alert('保存失败');
+                    const data = await res.json().catch(function() { return {}; });
+                    alert('保存失败: ' + (data.detail || ('HTTP ' + res.status)));
                 }
             } catch (e) {
                 alert('请求失败: ' + e.message);

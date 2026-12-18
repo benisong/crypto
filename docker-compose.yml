@@ -5,10 +5,10 @@ services:
     container_name: crypto-signal-backend
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
-      # 2.0 升级：挂载到宿主机用户目录，确保容器重建时数据不丢失
-      - ~/crypto-signal-data:/app/data
+      # 数据目录统一到宿主机用户目录，容器重建不丢失
+      - ${HOME}/crypto-signal-data:/app/data
     environment:
       - TZ=UTC
       # 海外 VPS 直连时留空即可；需要代理时在此处填写

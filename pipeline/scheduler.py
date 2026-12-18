@@ -15,13 +15,42 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from database import DatabaseManager
-from pipeline.runner import execute_pipeline, try_start, DB_PATH, LATEST_SIGNAL_FILE
+from pipeline.runner import (
+    DB_PATH,
+    LATEST_SIGNAL_FILE,
+    execute_pipeline,
+    pipeline_state,
+    release_maintenance,
+    try_acquire_maintenance,
+    try_start,
+)
 from pipeline.ai_cache_manager import AICacheManager
 from storage import get_config_value
 
 
 logger = logging.getLogger(__name__)
 _scheduler: BackgroundScheduler | None = None
+RETRY_DELAY_SECONDS = 600
+
+
+def _schedule_retry(job_id: str, func, args=()):
+    """一次性延迟任务：最多重试一次，避免无限排队。"""
+    run_date = datetime.now(timezone.utc) + timedelta(seconds=RETRY_DELAY_SECONDS)
+    if _scheduler is not None:
+        _scheduler.add_job(
+            func,
+            "date",
+            run_date=run_date,
+            args=list(args),
+            id=job_id,
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=RETRY_DELAY_SECONDS,
+        )
+    else:
+        timer = threading.Timer(RETRY_DELAY_SECONDS, lambda: func(*args))
+        timer.daemon = True
+        timer.start()
 
 
 def _scheduled_30m_collection():
@@ -30,11 +59,12 @@ def _scheduled_30m_collection():
     if not ok:
         logger.info(f"[定时任务 30m] 跳过：{why}")
         return
+    owner = pipeline_state.get("owner")
 
     def _worker():
         try:
             logger.info("[定时任务 30m] 开始执行")
-            execute_pipeline(reason="scheduled")
+            execute_pipeline(reason="scheduled", owner=owner)
             logger.info("[定时任务 30m] 执行完成")
         except Exception as e:
             logger.error(f"[定时任务 30m] 失败: {e}")
@@ -42,8 +72,16 @@ def _scheduled_30m_collection():
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def _scheduled_1d_aggregation():
-    """每日 00:00：聚合 1D K线"""
+def _scheduled_1d_aggregation(attempt: int = 0):
+    """每日 00:00：聚合 1D K线（与流水线互斥，最多延迟 10 分钟重试一次）"""
+    if not try_acquire_maintenance():
+        if attempt == 0:
+            logger.info("[定时任务 1D] 流水线正在运行，10 分钟后重试一次")
+            _schedule_retry("1d_aggregation_retry", _scheduled_1d_aggregation, args=(1,))
+        else:
+            logger.info("[定时任务 1D] 重试仍与流水线冲突，跳过本次")
+        return
+
     try:
         logger.info("[定时任务 1D] 开始聚合")
         db = DatabaseManager(DB_PATH)
@@ -65,7 +103,6 @@ def _scheduled_1d_aggregation():
             klines_30m = db.get_klines_30m(symbol, start_of_day, end_of_day)
 
             if klines_30m:
-                # 聚合为 1D
                 daily_open = klines_30m[-1]["open"]  # 最早的开盘价
                 daily_high = max(k["high"] for k in klines_30m)
                 daily_low = min(k["low"] for k in klines_30m)
@@ -82,11 +119,6 @@ def _scheduled_1d_aggregation():
                             daily_low,
                             daily_close,
                             daily_volume,
-                            end_of_day,
-                            None,
-                            None,
-                            None,
-                            None,
                         ]
                     ],
                 )
@@ -95,18 +127,28 @@ def _scheduled_1d_aggregation():
         logger.info("[定时任务 1D] 全部完成")
     except Exception as e:
         logger.error(f"[定时任务 1D] 失败: {e}")
+    finally:
+        release_maintenance()
 
 
-def _scheduled_morning_report():
-    """每日 00:05：生成早报"""
+def _scheduled_morning_report(attempt: int = 0):
+    """每日 00:05：生成早报（走流水线并发锁，最多延迟 10 分钟重试一次）"""
+    ok, why = try_start("morning_report")
+    if not ok:
+        if attempt == 0:
+            logger.info(f"[定时任务 早报] 启动被占用（{why}），10 分钟后重试一次")
+            _schedule_retry("morning_report_retry", _scheduled_morning_report, args=(1,))
+        else:
+            logger.info(f"[定时任务 早报] 重试仍被占用（{why}），跳过本次")
+        return
+    owner = pipeline_state.get("owner")
+
     def _worker():
         try:
             logger.info("[定时任务 早报] 开始生成")
 
-            # 执行完整流水线获取最新数据
-            result = execute_pipeline(reason="morning_report")
+            result = execute_pipeline(reason="morning_report", owner=owner)
 
-            # 生成早报
             db = DatabaseManager(DB_PATH)
             cache_manager = AICacheManager(db)
 
@@ -121,7 +163,6 @@ def _scheduled_morning_report():
             logger.error(f"[定时任务 早报] 失败: {e}")
 
     threading.Thread(target=_worker, daemon=True).start()
-
 
 
 def _startup_catch_up():
@@ -148,11 +189,9 @@ def start_scheduler() -> BackgroundScheduler:
 
     _scheduler = BackgroundScheduler(timezone="UTC")
 
-    # 任务 1：每 2 小时采集 30m K线
     _scheduler.add_job(
         _startup_catch_up,
-        # 延迟 15 秒，确保 DB 与网络就绪
-        'date',
+        "date",
         run_date=datetime.now(timezone.utc) + timedelta(seconds=15),
         id="startup_catch_up",
         replace_existing=True,
@@ -168,7 +207,6 @@ def start_scheduler() -> BackgroundScheduler:
         coalesce=True,
     )
 
-    # 任务 2：每日 00:00 聚合 1D K线
     _scheduler.add_job(
         _scheduled_1d_aggregation,
         CronTrigger(hour=0, minute=0),
@@ -177,7 +215,6 @@ def start_scheduler() -> BackgroundScheduler:
         max_instances=1,
     )
 
-    # 任务 3：每日 00:05 生成早报
     _scheduler.add_job(
         _scheduled_morning_report,
         CronTrigger(hour=0, minute=5),

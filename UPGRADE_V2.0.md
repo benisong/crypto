@@ -1,5 +1,7 @@
 # Crypto Signal V7 → 2.0 升级完成报告
 
+> **历史文档说明**：本文档记录当时的 V2.0 升级过程，部分模块、流程、接口与数据保留期限已随后续迭代变化。当前实现请以 `README.md`、`SCHEMA.md`、`docs/ARCHITECTURE.md` 为准。
+
 ## 升级概览
 
 成功完成从 JSON 文件存储到 SQLite 数据库的架构升级，实现多周期 K 线聚合引擎、智能 AI 缓存和 Docker 数据持久化。

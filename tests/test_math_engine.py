@@ -1,157 +1,114 @@
 """
-量化引擎单元测试：攻守平衡、无未来函数、风控点位
+指标函数与 V2 策略基础单元测试
 """
 import pandas as pd
+import pytest
 
 from pipeline.math_engine import (
-    analyze_4h_trend,
-    analyze_derivatives_penalty,
-    analyze_1h_momentum,
-    calculate_entry_zone,
-    calculate_risk_levels,
-    generate_signal,
+    _round_price,
+    calculate_adx,
+    calculate_atr,
+    calculate_bollinger_bands,
+    calculate_ema,
+    calculate_macd,
+    calculate_rsi,
 )
+from pipeline.strategy_4h1h import Strategy4H1H
 
 
-def _series(base: float, step: float, n: int = 120, last_volume_mult: float = 2.0):
+def _make_ohlcv(base: float, step: float, n: int, tf_ms: int):
     rows = []
     ts = 1_700_000_000_000
     for i in range(n):
         price = base * (1 + step) ** i
         rows.append([
-            ts + i * 3_600_000,
+            ts + i * tf_ms,
             price * 0.999,
             price * 1.002,
             price * 0.998,
             price,
-            1000.0 if i < n - 1 else 1000.0 * last_volume_mult,
+            1000.0,
         ])
     return rows
 
 
-def test_4h_bullish_structure():
-    result = analyze_4h_trend(_series(20000, 0.005))
-    assert result["structure"] == "多头排列"
-    assert result["score"] > 0
+class FakeAggregator:
+    def __init__(self, bars_4h, bars_1h):
+        self.bars_4h = bars_4h
+        self.bars_1h = bars_1h
+
+    def get_multi_period_ohlcv(self, symbol, period, bars=120):
+        if period == "4h":
+            return self.bars_4h[-bars:] if bars else self.bars_4h
+        if period == "1h":
+            return self.bars_1h[-bars:] if bars else self.bars_1h
+        return []
 
 
-def test_4h_bearish_structure():
-    result = analyze_4h_trend(_series(20000, -0.005))
-    assert result["structure"] == "空头排列"
-    assert result["score"] < 0
+def test_indicator_functions_basic():
+    rows = _make_ohlcv(20000, 0.002, 120, 3600_000)
+    df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+    ema = calculate_ema(df["close"], 21)
+    rsi = calculate_rsi(df["close"], 14)
+    macd_line, signal_line, hist = calculate_macd(df["close"])
+    upper, middle, lower = calculate_bollinger_bands(df["close"], 20)
+    atr = calculate_atr(df["high"], df["low"], df["close"], 14)
+    adx = calculate_adx(df["high"], df["low"], df["close"], 14)
+
+    assert ema.iloc[-1] > ema.iloc[0]
+    assert 0 <= rsi.iloc[-1] <= 100
+    assert len(macd_line) == len(signal_line) == len(hist) == len(df)
+    assert upper.iloc[-1] >= middle.iloc[-1] >= lower.iloc[-1]
+    assert atr.iloc[-1] > 0
+    assert 0 <= adx.iloc[-1] <= 100
 
 
-def test_entry_zone_bullish_pullback():
-    zone = calculate_entry_zone(close=105.0, ema21=100.0, atr=4.0, trend_direction="bullish")
-    assert zone["entry_upper"] == 100.0
-    assert zone["entry_lower"] == 98.0
-    assert zone["entry_lower"] < zone["entry_upper"]
+def test_indicator_causal_no_lookahead():
+    rows = _make_ohlcv(20000, 0.002, 60, 3600_000)
+    df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+    full = df
+    truncated = df.iloc[:-1]
+    assert calculate_ema(full["close"], 21).iloc[-2] == pytest.approx(
+        calculate_ema(truncated["close"], 21).iloc[-1]
+    )
+    assert calculate_rsi(full["close"], 14).iloc[-2] == pytest.approx(
+        calculate_rsi(truncated["close"], 14).iloc[-1]
+    )
 
 
-def test_risk_levels_bullish():
-    levels = calculate_risk_levels(close=100.0, atr=2.0, trend_direction="bullish",
-                                   sl_multiplier=1.5, tp_multiplier=3.0)
-    assert levels["stop_loss"] == 97.0
-    assert levels["take_profit_1"] == 106.0
-    assert levels["take_profit_2"] == 109.0
-    assert levels["risk_reward_ratio"] == 2.0
-    assert levels["position_size"] == "轻仓试探"
+def test_round_price_min_two_decimals():
+    assert _round_price(0.5637) == 0.5637
+    assert _round_price(1.2345) == round(1.2345, 3)
+    assert _round_price(95123.4) == 95123.4
 
 
-def test_risk_levels_neutral_has_no_levels():
-    levels = calculate_risk_levels(100.0, 2.0, "neutral", 1.5, 3.0)
-    assert levels["stop_loss"] is None
-    assert levels["position_size"] == "仅观察"
+def test_v2_strategy_bullish_signal():
+    bars_4h = _make_ohlcv(20000, 0.005, 200, 4 * 3600_000)
+    bars_1h = _make_ohlcv(20000, 0.004, 120, 3600_000)
+    strategy = Strategy4H1H(FakeAggregator(bars_4h, bars_1h))
+    signal = strategy.generate_signal("BTC/USDT", 1.5, 3.0)
 
-
-def test_funding_penalty_only_above_threshold():
-    calm = analyze_derivatives_penalty(0.0002, 0.05)   # 0.02% < 0.05%
-    assert calm["score"] == 0
-    assert calm["is_crowded"] is False
-
-    hot = analyze_derivatives_penalty(0.0015, 0.05)    # 0.15% > 0.05%
-    assert hot["score"] < 0
-    assert hot["is_crowded"] is True
-
-
-def test_overbought_uptrend_gives_pullback_label_not_neutral():
-    """
-    4H 明确多头 + 1H 严重超买时：
-    必须给出「趋势偏多·等回踩关注」+ 入场区间，而不是「观望」
-    """
-    market_data = {
-        "symbol": "BTC/USDT",
-        "success": True,
-        "ohlcv_4h": _series(20000, 0.005),
-        "ohlcv_1h": _series(20000, 0.004),
-        "funding_rate": 0.0001,
-        "open_interest": 1.0,
-        "volume_24h": 1.0,
-        "last_price": 1.0,
-    }
-
-    signal = generate_signal("BTC/USDT", market_data, 1.5, 3.0, 0.05)
-
+    assert "error" not in signal
+    assert signal["direction_4h"]["direction"] == "bullish"
+    assert signal["direction_4h"]["adx"] >= 20
+    assert signal["risk_levels"]["stop_loss"] < signal["timing_1h"]["close"]
+    assert signal["risk_levels"]["take_profit_1"] > signal["timing_1h"]["close"]
     assert signal["wait_for_pullback"] is True
-    assert signal["status"] == "趋势偏多·等回踩关注"
-    assert signal["entry_zone"] is not None
-    assert signal["entry_zone"]["entry_lower"] < signal["entry_zone"]["entry_upper"]
-    assert signal["risk_levels"]["stop_loss"] is not None
-    assert signal["risk_levels"]["risk_reward_ratio"] > 0
-
-    # 绘图数据：最近 24 根
-    assert len(signal["chart_data"]) == 24
-    assert {"timestamp", "close", "ema21"} <= set(signal["chart_data"][0])
 
 
-def test_overbought_downtrend_gives_rebound_label():
-    market_data = {
-        "symbol": "ETH/USDT",
-        "success": True,
-        "ohlcv_4h": _series(20000, -0.005),
-        "ohlcv_1h": _series(20000, -0.004),
-        "funding_rate": 0.0001,
-        "open_interest": 1.0,
-        "volume_24h": 1.0,
-        "last_price": 1.0,
-    }
-    signal = generate_signal("ETH/USDT", market_data, 1.5, 3.0, 0.05)
-    assert signal["status"] == "趋势偏空·等反弹关注"
-    assert signal["risk_levels"]["stop_loss"] > signal["current_price"]
+def test_v2_strategy_bearish_signal():
+    bars_4h = _make_ohlcv(20000, -0.005, 200, 4 * 3600_000)
+    bars_1h = _make_ohlcv(20000, -0.004, 120, 3600_000)
+    strategy = Strategy4H1H(FakeAggregator(bars_4h, bars_1h))
+    signal = strategy.generate_signal("ETH/USDT", 1.5, 3.0)
+
+    assert signal["direction_4h"]["direction"] == "bearish"
+    assert signal["risk_levels"]["stop_loss"] > signal["timing_1h"]["close"]
 
 
-def test_no_lookahead_uses_only_closed_candles():
-    """
-    只改动最后一根 K 线的收盘价，不应影响基于倒数第二根计算的结果中
-    本应"已确认"的部分：这里验证指标序列在最后两点之间不会出现
-    NaN 或用到未来数据（EMA/RSI 均为右对齐滚动计算）。
-    """
-    full = _series(20000, 0.002, n=60)
-    truncated = full[:-1]
-
-    full_signal = generate_signal(
-        "BTC/USDT",
-        {"symbol": "BTC/USDT", "success": True, "ohlcv_4h": full,
-         "ohlcv_1h": full, "funding_rate": 0.0, "open_interest": 0,
-         "volume_24h": 0, "last_price": 0},
-        1.5, 3.0, 0.05,
-    )
-    truncated_signal = generate_signal(
-        "BTC/USDT",
-        {"symbol": "BTC/USDT", "success": True, "ohlcv_4h": truncated,
-         "ohlcv_1h": truncated, "funding_rate": 0.0, "open_interest": 0,
-         "volume_24h": 0, "last_price": 0},
-        1.5, 3.0, 0.05,
-    )
-
-    # 用完整数据的倒数第二根 EMA21 与截断数据的最后一根 EMA21 比较
-    full_ema_at_prev = full_signal["chart_data"][-2]["ema21"]
-    trunc_ema_at_last = truncated_signal["chart_data"][-1]["ema21"]
-    assert abs(full_ema_at_prev - trunc_ema_at_last) < 1e-6
-
-
-def test_failed_market_data_returns_error():
-    signal = generate_signal("X/USDT", {"symbol": "X/USDT", "success": False, "error": "boom"},
-                             1.5, 3.0, 0.05)
+def test_v2_strategy_insufficient_data_returns_error():
+    bars_4h = _make_ohlcv(20000, 0.005, 100, 4 * 3600_000)
+    bars_1h = _make_ohlcv(20000, 0.004, 120, 3600_000)
+    strategy = Strategy4H1H(FakeAggregator(bars_4h, bars_1h))
+    signal = strategy.generate_signal("BTC/USDT", 1.5, 3.0)
     assert "error" in signal
-    assert signal["error"] == "boom"

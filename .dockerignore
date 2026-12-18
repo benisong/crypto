@@ -1,0 +1,14 @@
+.git
+.gitignore
+data/
+app.log
+*.log
+__pycache__/
+*.pyc
+.pytest_cache/
+venv/
+tests/
+scripts/
+deploy.sh
+docker-compose*.yml
+requirements-dev.txt

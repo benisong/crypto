@@ -1,3 +1,4 @@
+import copy
 import os
 import tempfile
 
@@ -14,20 +15,55 @@ import pytest  # noqa: E402
 import auth  # noqa: E402
 import server  # noqa: E402
 import storage  # noqa: E402
+from database import DatabaseManager  # noqa: E402
+from pipeline.runner import DB_PATH  # noqa: E402
+
+
+_DB_TABLES = (
+    "trade_events",
+    "trades",
+    "trade_plans",
+    "signal_snapshots",
+    "morning_reports",
+    "ai_cache",
+    "klines_1d",
+    "klines_30m",
+)
+
+
+def _reset_database():
+    db = DatabaseManager(DB_PATH)
+    with db.transaction() as conn:
+        for table in _DB_TABLES:
+            conn.execute(f"DELETE FROM {table}")
+
+
+def _reset_config():
+    config = storage.load_config()
+    for key, value in storage.DEFAULT_CONFIG.items():
+        if key in ("totp_secret", "session_secret"):
+            continue
+        config[key] = copy.deepcopy(value)
+    config["totp_secret"] = ""
+    config["plan_rules"] = {}
+    storage.save_config(config)
 
 
 @pytest.fixture(autouse=True)
 def reset_state():
-    """每个测试前清理限流记录、会话、流水线状态与数据文件"""
+    """每个测试前清理限流记录、会话、流水线状态、数据文件与数据库表"""
     auth.login_attempts.clear()
     auth.sessions.clear()
     server.pipeline_state.update(
-        {"is_running": False, "current_step": "", "last_error": None}
+        {"is_running": False, "current_step": "", "last_error": None, "owner": None}
     )
     server.setup_secrets.clear()
+    from pipeline import runner
 
-    # 重置 2FA，保证每个测试都能走首次初始化流程
-    storage.set_config_value("totp_secret", "")
+    runner.maintenance_state["running"] = False
+
+    _reset_config()
+    _reset_database()
 
     # 清理上一轮产出的信号文件
     for name in ("latest_signal.json", "history_signals.jsonl", "refresh_meta.json"):
@@ -42,7 +78,7 @@ def reset_state():
 def client():
     from fastapi.testclient import TestClient
 
-    with TestClient(server.app) as c:
+    with TestClient(server.app, base_url="https://testserver") as c:
         yield c
 
 

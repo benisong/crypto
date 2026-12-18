@@ -427,6 +427,10 @@ NEWS_HTML = r"""<!DOCTYPE html>
   function $(id){ return document.getElementById(id); }
   function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g,function(c){
     return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  function safeUrl(u){
+    var s=String(u==null?"":u).trim();
+    return /^https?:\/\//i.test(s) ? s : "#";
+  }
   function num(v,d){ return (v==null||isNaN(v))?d:Number(v); }
   function fmtPrice(v){
     if(v==null||isNaN(v)) return "—";
@@ -540,6 +544,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
       +'</div>';
   }
 
+  // Legacy card renderer (kept for backward compatibility with old-format latest_signal.json)
   function renderLegacyCard(sym, s){
     var st=statusStyle(s.status), sc=num(s.total_score,0), a=s.analysis||{}, t4=a.trend_4h||{}, m1=a.momentum_1h||{}, vol=a.volume||{}, der=a.derivatives||{}, rl=s.risk_levels||{}, chart=s.chart_data||[];
     var entry=''; if(s.wait_for_pullback&&s.entry_zone){ entry='<div class="entry">⏳ 建议回踩区间 '+fmtPrice(s.entry_zone.entry_lower)+' ~ '+fmtPrice(s.entry_zone.entry_upper)+'（勿市价追单）</div>'; }
@@ -564,7 +569,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
   function renderSignals(signals){
     var syms=Object.keys(signals||{}); if(!syms.length) return '';
     var cards=syms.map(function(sym){ var s=signals[sym]||{};
-      if(s.error) return '<div class="sigcard"><div class="sighead"><div class="sym">'+esc(sym)+'</div><div class="score" style="color:#dc2626">!</div></div><div class="errbox">'+(s.status==="no_realtime"?"⚠ 实时价拉取失败，暂不给出策略（非最新数据，仅供参考）":"数据异常："+esc(s.error))+'</div></div>';
+      if(s.error) return '<div class="sigcard"><div class="sighead"><div class="sym">'+esc(sym)+'</div><div class="score" style="color:#dc2626">!</div></div><div class="errbox">'+(s.status==="no_realtime"?"⚠ 实时价拉取失败，暂不给出策略（非最新数据，仅供参考）":(s.status==="stale_data"?"⚠ "+esc(s.error):"数据异常："+esc(s.error)))+'</div></div>';
       return isV2Signal(s)?renderV2Card(sym,s):renderLegacyCard(sym,s);
     }).join('');
     return '<div class="section"><div class="sec-title">📈 量化信号<span class="cnt">'+syms.length+' 个币种</span><span class="line"></span></div><div class="sgrid">'+cards+'</div></div>';
@@ -588,7 +593,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
   function drawMP(resp){
     var box=$("mpChartBox"), ind=$("mpInd"); if(!box) return;
     var ohlcv=(resp&&resp.ohlcv)||[], inds=(resp&&resp.indicators)||{};
-    if(!ohlcv.length){ box.innerHTML='<div class="empty">该周期暂无数据（数据库可能尚未采集，先点右上角「刷新」跑一次流水线）</div>'; if(ind)ind.innerHTML=''; return; }
+    if(!ohlcv.length){ box.innerHTML='<div class="empty">'+esc((resp&&resp.warning)||'该周期暂无数据（数据库可能尚未采集，先点右上角「刷新」跑一次流水线）')+'</div>'; if(ind)ind.innerHTML=''; return; }
     var closes=ohlcv.map(function(r){return Number(r[4]);});
     var w=760,h=230,pad=8;
     var lo=Math.min.apply(null,closes), hi=Math.max.apply(null,closes);
@@ -613,7 +618,8 @@ NEWS_HTML = r"""<!DOCTYPE html>
     svg+='<text x="'+(pad+2)+'" y="'+(Y(hi).toFixed(1))+'" font-size="13" fill="#93a0b4" font-family="monospace">'+hi.toFixed(1)+'</text>'
       +'<text x="'+(pad+2)+'" y="'+(Y(lo)+13).toFixed(1)+'" font-size="13" fill="#93a0b4" font-family="monospace">'+lo.toFixed(1)+'</text>';
     svg+='</svg>';
-    box.innerHTML=svg;
+    var warn = (resp && resp.warning) ? ('<div class="cwarn" style="margin-top:8px">⚠ '+esc(resp.warning)+'</div>') : '';
+    box.innerHTML=svg + warn;
     if(ind) ind.innerHTML = '最新收盘 <b>'+fmtPrice(inds.current_price)+'</b>'
       +'<span>MA5 <b>'+fmtPrice(inds.ma5)+'</b></span><span>MA10 <b>'+fmtPrice(inds.ma10)+'</b></span><span>MA20 <b>'+fmtPrice(inds.ma20)+'</b></span>'
       +'<span>支撑 <b style="color:#16a34a">'+fmtPrice(inds.support)+'</b></span><span>阻力 <b style="color:#dc2626">'+fmtPrice(inds.resistance)+'</b></span>';
@@ -661,7 +667,7 @@ NEWS_HTML = r"""<!DOCTYPE html>
     var chs=[{k:'fed_macro',label:'🏦 美联储 · 宏观'},{k:'wall_street',label:'📊 华尔街 · 机构'},{k:'crypto_giants',label:'🪙 加密巨头 · 监管'},{k:'custom',label:'📡 自定义 RSS'}];
     var total=0;
     var cols=chs.map(function(ch){ var items=intel[ch.k]||[]; total+=items.length;
-      var lis=items.length?items.map(function(it){return '<li><a class="item" target="_blank" rel="noopener" href="'+esc(it.link||'#')+'">'+esc(it.title||'(无标题)')+'</a><div class="meta"><span class="tag">'+esc(it.tag||'')+'</span><span class="time">'+esc(fmtTime(it.published))+'</span></div></li>';}).join(''):'<div class="empty">暂无快讯</div>';
+      var lis=items.length?items.map(function(it){return '<li><a class="item" target="_blank" rel="noopener" href="'+esc(safeUrl(it.link))+'">'+esc(it.title||'(无标题)')+'</a><div class="meta"><span class="tag">'+esc(it.tag||'')+'</span><span class="time">'+esc(fmtTime(it.published))+'</span></div></li>';}).join(''):'<div class="empty">暂无快讯</div>';
       return '<div class="feed"><h4>'+ch.label+' <span class="cnt">'+(intel[ch.k]||[]).length+' 条</span></h4><ul>'+lis+'</ul></div>';
     }).join('');
     return '<div class="section"><div class="sec-title">📰 四维金融情报<span class="cnt">共 '+total+' 条</span><span class="line"></span></div><div class="newsgrid">'+cols+'</div></div>';
@@ -972,14 +978,20 @@ NEWS_HTML = r"""<!DOCTYPE html>
   }
 
   function setConn(ok,text){ var c=$("conn"); c.className="pill "+(ok?"ok":"err"); c.textContent="● "+text; }
-  function showLogin(){ STATE.authed=false; var a=document.querySelector("#loginOverlay a.btn"); if(a) a.href="/manage-panel?next="+encodeURIComponent(location.pathname+location.search); $("loginOverlay").classList.remove("hidden"); var cs=$("calcSec"); if(cs) cs.classList.add("hidden"); setConn(false,"未登录"); }
+  function resetTransientState(){
+    STATE.plan=null; STATE.trades={};
+    var ts=$("tradeSec"); if(ts) ts.classList.add("hidden");
+    var fo=$("formOverlay"); if(fo) fo.classList.add("hidden");
+    var fb=$("formBox"); if(fb) fb.innerHTML="";
+  }
+  function showLogin(){ STATE.authed=false; var a=document.querySelector("#loginOverlay a.btn"); if(a) a.href="/manage-panel?next="+encodeURIComponent(location.pathname+location.search); $("loginOverlay").classList.remove("hidden"); var cs=$("calcSec"); if(cs) cs.classList.add("hidden"); resetTransientState(); setConn(false,"未登录"); }
 
   async function loadData(){
     var res;
     try{ res=await fetch("/api/signals",{credentials:"include",cache:"no-store"}); }
     catch(e){ setConn(false,"请求失败"); return; }
     if(res.status===401){ showLogin(); return; }
-    if(res.status===404){ setConn(false,"无数据"); var cs2=$("calcSec"); if(cs2) cs2.classList.add("hidden"); $("content").innerHTML='<div class="section"><div class="briefcard full"><p>暂无信号数据，请点右上角「刷新」触发一次流水线。</p></div></div>'; return; }
+    if(res.status===404){ setConn(false,"无数据"); var cs2=$("calcSec"); if(cs2) cs2.classList.add("hidden"); resetTransientState(); $("content").innerHTML='<div class="section"><div class="briefcard full"><p>暂无信号数据，请点右上角「刷新」触发一次流水线。</p></div></div>'; return; }
     if(!res.ok){ setConn(false,"HTTP "+res.status); return; }
     var data=await res.json();
     STATE.data=data; STATE.version=data.version; STATE.authed=true;

@@ -5,14 +5,17 @@ import asyncio
 import json
 import os
 import threading
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 import logging
 
 from database import DatabaseManager
+from pipeline.freshness import check_kline_freshness
 from pipeline.kline_collector import KlineCollector
 from pipeline.kline_aggregator import KlineAggregator
+from pipeline.realtime import build_realtime_block, latest_closed_30m_close
 from pipeline.strategy_4h1h import Strategy4H1H
 from pipeline.ai_cache_manager import AICacheManager
 from pipeline.collectors import (
@@ -40,7 +43,9 @@ pipeline_state = {
     "is_running": False,
     "current_step": "",
     "last_error": None,
+    "owner": None,
 }
+maintenance_state = {"running": False}
 
 
 def _now_iso() -> str:
@@ -54,14 +59,20 @@ def update_state(is_running: bool, current_step: str = "", last_error: Optional[
 
 
 def get_next_version() -> int:
-    """递增版本号（基于磁盘最新文件）"""
-    if not LATEST_SIGNAL_FILE.exists():
-        return 1
+    """递增版本号（同时参考最新文件与数据库快照最大版本，删除文件也不回退）"""
+    file_version = 0
+    if LATEST_SIGNAL_FILE.exists():
+        try:
+            with open(LATEST_SIGNAL_FILE, "r", encoding="utf-8") as f:
+                file_version = int(json.load(f).get("version", 0))
+        except Exception:
+            file_version = 0
+    db_version = 0
     try:
-        with open(LATEST_SIGNAL_FILE, "r", encoding="utf-8") as f:
-            return int(json.load(f).get("version", 0)) + 1
+        db_version = DatabaseManager(DB_PATH).get_max_signal_version()
     except Exception:
-        return 1
+        db_version = 0
+    return max(file_version, db_version) + 1
 
 
 def read_latest_version() -> int:
@@ -86,16 +97,25 @@ def atomic_write_json(filepath: Path, data: Dict[str, Any]):
             pass
         raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
 
+    from json_utils import sanitize_json
+
     temp_path = filepath.with_suffix(filepath.suffix + ".tmp")
     with open(temp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False, default=_default)
+        json.dump(
+            sanitize_json(data),
+            f,
+            indent=2,
+            ensure_ascii=False,
+            default=_default,
+            allow_nan=False,
+        )
         f.flush()
         os.fsync(f.fileno())
     os.replace(temp_path, filepath)
 
 
 def append_history(entry: Dict[str, Any]):
-    """追加历史记录，自动保留最近 100 条"""
+    """追加历史记录，自动保留最近 100 条（唯一临时文件 + 原子替换）"""
     lines = []
     if HISTORY_FILE.exists():
         with open(HISTORY_FILE, "r", encoding="utf-8") as f:
@@ -104,10 +124,21 @@ def append_history(entry: Dict[str, Any]):
     lines.append(json.dumps(entry, ensure_ascii=False) + "\n")
     lines = lines[-MAX_HISTORY:]
 
-    temp_path = HISTORY_FILE.with_suffix(".jsonl.tmp")
-    with open(temp_path, "w", encoding="utf-8") as f:
-        f.writelines(lines)
-    os.replace(temp_path, HISTORY_FILE)
+    temp_path = HISTORY_FILE.with_name(
+        f".{HISTORY_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
+    try:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, HISTORY_FILE)
+    finally:
+        if temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
 
 
 def _load_refresh_meta() -> Dict[str, Any]:
@@ -142,68 +173,8 @@ def _mark_manual_refresh():
     _save_refresh_meta(meta)
 
 
-def _latest_closed_30m_close(db: DatabaseManager, symbol: str) -> Optional[float]:
-    """数据库里最新一根已收盘 30m 的收盘价（用于计算实时价偏离度）"""
-    try:
-        row = db.conn.execute(
-            "SELECT close FROM klines_30m WHERE symbol = ? ORDER BY open_time DESC LIMIT 1",
-            (symbol,),
-        ).fetchone()
-        return float(row["close"]) if row else None
-    except Exception:
-        return None
-
-
-def _build_realtime_block(
-    rt: Dict[str, Any],
-    signal: Dict[str, Any],
-    last_close: Optional[float],
-) -> Dict[str, Any]:
-    """
-    组装实时参照价：价格、来源、时间、所属 30m 区间、相对关键位的位置。
-    仅用于 1H/短期参照；4H 趋势始终基于 30m 聚合的已收盘 K 线。
-    """
-    now = datetime.now(timezone.utc)
-    start = now.replace(minute=0 if now.minute < 30 else 30, second=0, microsecond=0)
-    end = start + timedelta(minutes=30)
-
-    price = float(rt["price"])
-    t1 = signal.get("timing_1h") or {}
-    rl = signal.get("risk_levels") or {}
-
-    position: Dict[str, Any] = {}
-    if last_close:
-        position["vs_last_close_pct"] = round((price - last_close) / last_close * 100, 3)
-    ema21 = t1.get("ema21")
-    if ema21:
-        position["vs_ema21_pct"] = round((price - ema21) / ema21 * 100, 3)
-    bb_upper, bb_lower = t1.get("bb_upper"), t1.get("bb_lower")
-    if bb_upper is not None and bb_lower is not None and bb_upper > bb_lower:
-        pct_b = (price - bb_lower) / (bb_upper - bb_lower)
-        position["bb_pct_b"] = round(pct_b, 3)
-        position["bb_zone"] = (
-            "下轨下方" if pct_b < 0
-            else "下轨-中轨" if pct_b < 0.5
-            else "中轨-上轨" if pct_b <= 1
-            else "上轨上方"
-        )
-    for key, label in (
-        ("stop_loss", "stop_loss"),
-        ("take_profit_1", "tp1"),
-        ("take_profit_2", "tp2"),
-    ):
-        level = rl.get(key)
-        if level:
-            position[f"vs_{label}_pct"] = round((price - level) / level * 100, 3)
-
-    return {
-        "price": price,
-        "source": "ticker",
-        "ts": rt.get("ts") or _now_iso(),
-        "exchange": rt.get("exchange"),
-        "kline_range": f"{start.strftime('%H:%M')}-{end.strftime('%H:%M')}",
-        "position": position,
-    }
+_latest_closed_30m_close = latest_closed_30m_close
+_build_realtime_block = build_realtime_block
 
 
 async def _run_pipeline_async(reason: str = "manual") -> Dict[str, Any]:
@@ -242,8 +213,19 @@ async def _run_pipeline_async(reason: str = "manual") -> Dict[str, Any]:
     atr_tp = float(get_config_value("atr_tp_multiplier", 3.0))
 
     signals: Dict[str, Any] = {}
+    collection_by_symbol = collection_result.get("results") or {}
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 
     for symbol in symbols:
+        collect_info = collection_by_symbol.get(symbol) or {}
+        if not collect_info.get("success"):
+            collect_error = str(collect_info.get("error") or "采集失败")[:200]
+            signals[symbol] = {
+                "symbol": symbol,
+                "status": "stale_data",
+                "error": f"K线采集失败，暂不给出策略：{collect_error}",
+            }
+            continue
         if symbol in failed_symbols:
             signals[symbol] = {
                 "symbol": symbol,
@@ -251,9 +233,20 @@ async def _run_pipeline_async(reason: str = "manual") -> Dict[str, Any]:
                 "error": "实时价拉取失败，暂不给出策略（非最新数据，仅供参考）",
             }
             continue
+
+        fresh, stale_reason = check_kline_freshness(db, symbol, now_ms)
+        if not fresh:
+            signals[symbol] = {
+                "symbol": symbol,
+                "status": "stale_data",
+                "error": stale_reason or "K线数据过期，暂不给出策略",
+            }
+            continue
+
         try:
             signal = strategy.generate_signal(symbol, atr_sl, atr_tp)
             if "error" not in signal:
+                signal["data_source"] = collect_info.get("exchange") or "unknown"
                 signal["realtime"] = _build_realtime_block(
                     realtime[symbol],
                     signal,
@@ -277,7 +270,7 @@ async def _run_pipeline_async(reason: str = "manual") -> Dict[str, Any]:
     for symbol, signal in signals.items():
         if "error" not in signal and "realtime" in signal:
             try:
-                ai_analyses[symbol] = await cache_manager.get_or_generate_ai_analysis(
+                ai_analyses[symbol] = await cache_manager.analyze_symbol(
                     symbol, "4h", intelligence, fear_greed, signal
                 )
             except Exception as e:
@@ -313,6 +306,7 @@ async def _run_pipeline_async(reason: str = "manual") -> Dict[str, Any]:
     append_history({
         "version": version,
         "generated_at": result["generated_at"],
+        "sentiment": _extract_sentiment(result),
         "signals_summary": {
             symbol: {
                 "direction": sig.get("direction_4h", {}).get("direction", "unknown")
@@ -328,18 +322,35 @@ async def _run_pipeline_async(reason: str = "manual") -> Dict[str, Any]:
     return result
 
 
-def execute_pipeline(reason: str = "manual") -> Dict[str, Any]:
+def _extract_sentiment(result: Dict[str, Any]) -> str:
+    for analysis in (result.get("ai_analyses") or {}).values():
+        if isinstance(analysis, dict) and not analysis.get("error"):
+            label = analysis.get("market_sentiment_label")
+            if label:
+                return str(label)
+    today = (result.get("fear_greed") or {}).get("today") or {}
+    return str(today.get("classification") or "")
+
+
+def execute_pipeline(reason: str = "manual", owner: Optional[str] = None) -> Dict[str, Any]:
     """在调用线程内执行完整流水线（供后台线程 / 定时任务调用）"""
+    if owner is None:
+        owner = pipeline_state.get("owner")
     try:
         result = asyncio.run(_run_pipeline_async(reason))
         if reason == "manual":
             _mark_manual_refresh()
         return result
     except Exception as e:
-        update_state(False, "", f"流水线执行失败: {e}")
+        with _start_guard:
+            if owner is None or pipeline_state.get("owner") == owner:
+                update_state(False, "", f"流水线执行失败: {e}")
         raise
     finally:
-        pipeline_state["is_running"] = False
+        with _start_guard:
+            if owner is None or pipeline_state.get("owner") == owner:
+                pipeline_state["is_running"] = False
+                pipeline_state["owner"] = None
 
 
 def try_start(reason: str = "manual") -> tuple[bool, str]:
@@ -350,6 +361,8 @@ def try_start(reason: str = "manual") -> tuple[bool, str]:
     with _start_guard:
         if pipeline_state["is_running"]:
             return False, "流水线正在运行中"
+        if maintenance_state["running"]:
+            return False, "数据库维护任务正在运行中"
 
         if reason == "scheduled":
             gap = minutes_since_manual_refresh()
@@ -357,9 +370,24 @@ def try_start(reason: str = "manual") -> tuple[bool, str]:
                 return False, f"距上次手动刷新仅 {gap:.0f} 分钟，跳过本次定时任务"
 
         pipeline_state["is_running"] = True
-        pipeline_state["current_step"] = "0/3 准备中"
+        pipeline_state["current_step"] = "0/6 准备中"
         pipeline_state["last_error"] = None
+        pipeline_state["owner"] = uuid.uuid4().hex
         return True, ""
+
+
+def try_acquire_maintenance() -> bool:
+    """维护任务（如 1D 聚合）与流水线互斥。"""
+    with _start_guard:
+        if pipeline_state["is_running"] or maintenance_state["running"]:
+            return False
+        maintenance_state["running"] = True
+        return True
+
+
+def release_maintenance():
+    with _start_guard:
+        maintenance_state["running"] = False
 
 
 def run_pipeline_sync(reason: str = "manual") -> Dict[str, Any]:
@@ -367,4 +395,5 @@ def run_pipeline_sync(reason: str = "manual") -> Dict[str, Any]:
     started, why = try_start(reason)
     if not started:
         raise RuntimeError(why)
-    return execute_pipeline(reason=reason)
+    owner = pipeline_state.get("owner")
+    return execute_pipeline(reason=reason, owner=owner)

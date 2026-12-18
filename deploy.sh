@@ -43,13 +43,20 @@ echo "==> 构建并启动容器"
 $COMPOSE up -d --build
 
 echo "==> 等待服务就绪"
+READY=0
 for i in $(seq 1 30); do
     if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
         echo "   服务已就绪"
+        READY=1
         break
     fi
     sleep 2
 done
+if [ "${READY}" -ne 1 ]; then
+    echo "错误：服务未在预期时间内就绪" >&2
+    $COMPOSE logs --tail=80 || true
+    exit 1
+fi
 
 IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
 [ -z "${IP_ADDR}" ] && IP_ADDR="服务器IP"

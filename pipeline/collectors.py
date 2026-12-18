@@ -6,10 +6,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Any
 from urllib.parse import quote
 
-import ccxt
 import feedparser
 
-from netutil import ccxt_proxies, make_async_client
+from netutil import make_async_client
+from pipeline.exchanges import exchange_candidates, make_exchange, resolve_symbol
 from storage import get_config_value
 
 
@@ -66,113 +66,6 @@ RSS_FEEDS = {
 }
 
 
-def _exchange_candidates() -> List[str]:
-    """主力取 Binance 永续，备用源仅在配置中显式开启时使用"""
-    candidates = ["binance"]
-    for name in get_config_value("market_fallback_exchanges", []) or []:
-        if name and name not in candidates:
-            candidates.append(name)
-    return candidates
-
-
-def _resolve_symbol(exchange, symbol: str) -> str:
-    """
-    把 "BTC/USDT" 解析为该交易所实际可用的合约 symbol。
-    Binance 永续直接用 "BTC/USDT"；OKX 等需要 "BTC/USDT:USDT"。
-    """
-    markets = exchange.markets or {}
-    if symbol in markets:
-        return symbol
-
-    swap = f"{symbol}:USDT"
-    if swap in markets:
-        return swap
-
-    # 兜底：按 base/quote 找任意 swap 市场
-    base, _, quote = symbol.partition("/")
-    for market in markets.values():
-        if (market.get("base") == base and market.get("quote") == quote
-                and (market.get("swap") or market.get("contract"))):
-            return market["symbol"]
-
-    return symbol
-
-
-def _collect_sync(exchange, symbol: str) -> Dict[str, Any]:
-    """单个交易所的同步采集逻辑"""
-    exchange.load_markets()
-    resolved = _resolve_symbol(exchange, symbol)
-
-    # 仅取已收盘的蜡烛：丢弃最后一根未完结 K 线，杜绝未来函数
-    ohlcv_4h = exchange.fetch_ohlcv(resolved, "4h", limit=121)[:-1]
-    ohlcv_1h = exchange.fetch_ohlcv(resolved, "1h", limit=121)[:-1]
-
-    if len(ohlcv_4h) < 60 or len(ohlcv_1h) < 60:
-        raise ValueError(f"{resolved} K 线数量不足（4H={len(ohlcv_4h)}, 1H={len(ohlcv_1h)}）")
-
-    # 资金费率
-    funding_rate = 0.0
-    try:
-        funding_info = exchange.fetch_funding_rate(resolved)
-        funding_rate = funding_info.get("fundingRate", 0.0) or 0.0
-    except Exception:
-        pass
-
-    # 24h 行情
-    ticker = exchange.fetch_ticker(resolved)
-
-    # 持仓量
-    open_interest = 0.0
-    try:
-        oi_data = exchange.fetch_open_interest(resolved)
-        open_interest = oi_data.get("openInterest", 0.0) or 0.0
-    except Exception:
-        pass
-
-    return {
-        "symbol": symbol,
-        "success": True,
-        "exchange": exchange.id,
-        "exchange_symbol": resolved,
-        "ohlcv_4h": ohlcv_4h,
-        "ohlcv_1h": ohlcv_1h,
-        "funding_rate": funding_rate,
-        "open_interest": open_interest,
-        "volume_24h": ticker.get("quoteVolume", 0.0) or 0.0,
-        "last_price": ticker.get("last", 0.0) or 0.0,
-    }
-
-
-async def collect_market_data(symbol: str) -> Dict[str, Any]:
-    """
-    采集单个币种的盘面数据（单币种异常隔离）
-    - 4H K线（120根）、1H K线（120根）
-    - 实时资金费率、合约持仓量、24h 成交额
-    """
-    errors = []
-
-    for name in _exchange_candidates():
-        exchange_config = {
-            "enableRateLimit": True,
-            "options": {"defaultType": "future"},
-        }
-        proxies = ccxt_proxies()
-        if proxies:
-            exchange_config["proxies"] = proxies
-
-        try:
-            exchange = getattr(ccxt, name)(exchange_config)
-            return await asyncio.to_thread(_collect_sync, exchange, symbol)
-        except Exception as e:
-            errors.append(f"{name}: {str(e).splitlines()[0][:160]}")
-
-    return {
-        "symbol": symbol,
-        "success": False,
-        "error": " | ".join(errors),
-    }
-
-
 async def fetch_realtime_tickers(symbols: List[str]) -> Dict[str, Dict[str, Any]]:
     """
     拉取 ticker 实时价，仅作 1H/短期策略参照，不写入 K 线库、不参与 4H 计算。
@@ -181,30 +74,31 @@ async def fetch_realtime_tickers(symbols: List[str]) -> Dict[str, Dict[str, Any]
 
     def _fetch_sync() -> Dict[str, Dict[str, Any]]:
         result: Dict[str, Dict[str, Any]] = {}
-        last_err = ""
-        for name in _exchange_candidates():
-            exchange_config = {
-                "enableRateLimit": True,
-                "timeout": 5000,
-                "options": {"defaultType": "future"},
-            }
-            proxies = ccxt_proxies()
-            if proxies:
-                exchange_config["proxies"] = proxies
+        pending = set(symbols)
+        errors: Dict[str, List[str]] = {symbol: [] for symbol in symbols}
+        order = list(symbols)
+
+        for name in exchange_candidates():
+            if not pending:
+                break
             try:
-                exchange = getattr(ccxt, name)(exchange_config)
+                exchange = make_exchange(name, timeout=5000)
                 exchange.load_markets()
             except Exception as e:
-                last_err = f"{name}: {str(e).splitlines()[0][:160]}"
+                err = f"{name}: {str(e).splitlines()[0][:160]}"
+                for symbol in pending:
+                    errors[symbol].append(err)
                 continue
 
-            for symbol in symbols:
+            for symbol in order:
+                if symbol not in pending:
+                    continue
                 try:
-                    resolved = _resolve_symbol(exchange, symbol)
+                    resolved = resolve_symbol(exchange, symbol)
                     ticker = exchange.fetch_ticker(resolved)
                     price = ticker.get("last")
-                    if price is None:
-                        raise ValueError("ticker 无 last 价格")
+                    if price is None or float(price) <= 0:
+                        raise ValueError("ticker 无有效 last 价格")
                     result[symbol] = {
                         "success": True,
                         "price": float(price),
@@ -212,19 +106,16 @@ async def fetch_realtime_tickers(symbols: List[str]) -> Dict[str, Dict[str, Any]
                         or datetime.now(timezone.utc).isoformat(),
                         "exchange": name,
                     }
+                    pending.discard(symbol)
                 except Exception as e:
-                    result.setdefault(symbol, {
-                        "success": False,
-                        "error": f"{name}: {str(e).splitlines()[0][:160]}",
-                    })
+                    errors[symbol].append(f"{name}: {str(e).splitlines()[0][:160]}")
 
-            if any(item.get("success") for item in result.values()):
-                return result
-
-        for symbol in symbols:
-            result.setdefault(
-                symbol, {"success": False, "error": last_err or "无可用交易所"}
-            )
+        for symbol in order:
+            if symbol not in result:
+                result[symbol] = {
+                    "success": False,
+                    "error": " | ".join(errors[symbol]) or "无可用交易所",
+                }
         return result
 
     return await asyncio.to_thread(_fetch_sync)
@@ -254,9 +145,13 @@ async def fetch_rss_feed(url: str, tag: str, timeout: int = 10) -> List[Dict[str
                 if published and published < cutoff_time:
                     continue
 
+                raw_link = str(entry.get("link", "") or "").strip()
+                link = ""
+                if raw_link.lower().startswith(("http://", "https://")):
+                    link = raw_link
                 items.append({
                     "title": entry.get("title", ""),
-                    "link": entry.get("link", ""),
+                    "link": link,
                     "published": published.isoformat() if published else "",
                     "tag": tag
                 })
@@ -339,27 +234,3 @@ async def fetch_fear_greed_index() -> Dict[str, Any]:
         print(f"Failed to fetch Fear & Greed Index: {e}")
 
     return {"today": None, "yesterday": None}
-
-
-async def run_collection() -> Dict[str, Any]:
-    """
-    运行完整采集流程
-    """
-    symbols = get_config_value("symbols", ["BTC/USDT", "ETH/USDT", "SOL/USDT"])
-
-    # 并发采集盘面数据
-    market_tasks = [collect_market_data(symbol) for symbol in symbols]
-    market_data = await asyncio.gather(*market_tasks)
-
-    # 并发采集情报和指数
-    intelligence, fear_greed = await asyncio.gather(
-        collect_intelligence(),
-        fetch_fear_greed_index()
-    )
-
-    return {
-        "market_data": {item["symbol"]: item for item in market_data},
-        "intelligence": intelligence,
-        "fear_greed_index": fear_greed,
-        "collected_at": datetime.utcnow().isoformat()
-    }

@@ -4,12 +4,15 @@
 import json
 import os
 import secrets
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List
 
 
 DATA_DIR = Path(os.environ.get("CRYPTO_DATA_DIR", Path(__file__).parent / "data"))
 CONFIG_FILE = DATA_DIR / "system_config.json"
+_config_lock = threading.RLock()
 
 
 DEFAULT_CONFIG = {
@@ -50,33 +53,60 @@ def init_storage():
 
 def load_config() -> Dict[str, Any]:
     """加载配置"""
-    if not CONFIG_FILE.exists():
-        init_storage()
+    with _config_lock:
+        if not CONFIG_FILE.exists():
+            init_storage()
 
-    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+
+def _save_config_unlocked(config: Dict[str, Any]):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(
+        prefix=".system_config.", suffix=".tmp", dir=str(DATA_DIR)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, CONFIG_FILE)
+        os.chmod(CONFIG_FILE, 0o600)
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
 
 
 def save_config(config: Dict[str, Any]):
-    """保存配置"""
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2, ensure_ascii=False)
+    """原子保存配置"""
+    with _config_lock:
+        _save_config_unlocked(config)
 
-    # 确保文件权限为 600
-    os.chmod(CONFIG_FILE, 0o600)
+
+def update_config(updates: Dict[str, Any]) -> Dict[str, Any]:
+    """在锁内完成读取-修改-写入，返回更新后的配置"""
+    with _config_lock:
+        config = load_config()
+        config.update(updates)
+        _save_config_unlocked(config)
+        return dict(config)
 
 
 def get_config_value(key: str, default: Any = None) -> Any:
     """获取配置项"""
-    config = load_config()
-    return config.get(key, default)
+    with _config_lock:
+        config = load_config()
+        return config.get(key, default)
 
 
 def set_config_value(key: str, value: Any):
     """设置配置项"""
-    config = load_config()
-    config[key] = value
-    save_config(config)
+    update_config({key: value})
 
 
 def mask_api_key(api_key: str) -> str:

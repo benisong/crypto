@@ -2,6 +2,7 @@
 4H+1H 策略引擎：4H 定方向，1H 找时机
 """
 from typing import Dict, List, Any
+import math
 import pandas as pd
 import logging
 
@@ -42,30 +43,28 @@ class Strategy4H1H:
 
         latest = df.iloc[-1]
 
-        if pd.isna(latest["ma20"]) or latest["ma10"] == 0:
+        if pd.isna(latest["ma20"]) or pd.isna(latest["ma10"]) or latest["ma10"] == 0:
             return {"is_consolidating": False}
 
-        # MA 紧密度：(MA20 - MA5) / MA10 < 2%
         ma_range = abs(latest["ma20"] - latest["ma5"]) / latest["ma10"]
-        is_tight = ma_range < 0.02
+        is_tight = bool(pd.notna(ma_range) and ma_range < 0.02)
 
-        # 成交量萎缩：当前量 < 20 周期均量的 70%
-        volume_shrink = (
-            latest["volume"] < latest["volume_ma20"] * 0.7
-            if not pd.isna(latest["volume_ma20"])
-            else False
-        )
+        volume_ma20 = latest["volume_ma20"]
+        if pd.isna(volume_ma20) or volume_ma20 <= 0:
+            volume_shrink = False
+            volume_ratio = None
+        else:
+            volume_shrink = latest["volume"] < volume_ma20 * 0.7
+            volume_ratio = float(latest["volume"] / volume_ma20)
+            if not pd.notna(volume_ratio):
+                volume_ratio = None
 
-        is_consolidating = is_tight and volume_shrink
+        is_consolidating = bool(is_tight and volume_shrink)
 
         return {
-            "is_consolidating": bool(is_consolidating),
-            "ma_range_pct": float(ma_range * 100),
-            "volume_ratio": (
-                float(latest["volume"] / latest["volume_ma20"])
-                if not pd.isna(latest["volume_ma20"])
-                else None
-            ),
+            "is_consolidating": is_consolidating,
+            "ma_range_pct": float(ma_range * 100) if pd.notna(ma_range) else None,
+            "volume_ratio": volume_ratio,
             "ma5": float(latest["ma5"]) if not pd.isna(latest["ma5"]) else None,
             "ma10": float(latest["ma10"]) if not pd.isna(latest["ma10"]) else None,
             "ma20": float(latest["ma20"]) if not pd.isna(latest["ma20"]) else None,
@@ -149,41 +148,51 @@ class Strategy4H1H:
         df["macd_hist"] = histogram
 
         upper, middle, lower = calculate_bollinger_bands(df["close"], 20)
-        df["bb_pct_b"] = (df["close"] - lower) / (upper - lower)
+        width = (upper - lower).replace(0, float("nan"))
+        df["bb_pct_b"] = (df["close"] - lower) / width
 
         latest = df.iloc[-1]
         prev = df.iloc[-2] if len(df) > 1 else latest
 
-        # RSI 评分
+        rsi_value = latest["rsi"]
         rsi_signal = (
             "oversold"
-            if latest["rsi"] < 30
-            else "overbought" if latest["rsi"] > 70 else "neutral"
+            if pd.notna(rsi_value) and rsi_value < 30
+            else "overbought"
+            if pd.notna(rsi_value) and rsi_value > 70
+            else "neutral"
         )
 
         # MACD 柱状体斜率
         macd_slope = latest["macd_hist"] - prev["macd_hist"]
-        macd_signal = "bullish" if macd_slope > 0 else "bearish"
+        if pd.isna(macd_slope):
+            macd_signal = None
+        else:
+            macd_signal = "bullish" if macd_slope > 0 else "bearish"
 
         # 布林带位置
-        bb_position = (
-            "lower"
-            if latest["bb_pct_b"] < 0.2
-            else "upper" if latest["bb_pct_b"] > 0.8 else "middle"
-        )
+        bb_pct = latest["bb_pct_b"]
+        if pd.isna(bb_pct):
+            bb_position = None
+        elif bb_pct < 0.2:
+            bb_position = "lower"
+        elif bb_pct > 0.8:
+            bb_position = "upper"
+        else:
+            bb_position = "middle"
 
         # 整理检测
         consolidation = self.detect_consolidation(ohlcv_1h)
 
         return {
-            "rsi": float(latest["rsi"]) if not pd.isna(latest["rsi"]) else None,
+            "rsi": float(rsi_value) if pd.notna(rsi_value) else None,
             "rsi_signal": rsi_signal,
             "macd_hist": (
-                float(latest["macd_hist"]) if not pd.isna(latest["macd_hist"]) else None
+                float(latest["macd_hist"]) if pd.notna(latest["macd_hist"]) else None
             ),
             "macd_signal": macd_signal,
             "bb_pct_b": (
-                float(latest["bb_pct_b"]) if not pd.isna(latest["bb_pct_b"]) else None
+                float(bb_pct) if pd.notna(bb_pct) else None
             ),
             "bb_position": bb_position,
             # 布林带上下轨：供实时参照价计算当前 %B 区间使用
@@ -216,7 +225,7 @@ class Strategy4H1H:
         atr_4h = direction_4h.get("atr_4h")
         close = timing_1h.get("close")
 
-        if atr_4h and close:
+        if atr_4h is not None and close is not None and math.isfinite(atr_4h) and math.isfinite(close):
             if direction_4h["direction"] == "bullish":
                 sl = close - atr_4h * atr_sl_multiplier
                 tp1 = close + atr_4h * atr_tp_multiplier
@@ -232,18 +241,19 @@ class Strategy4H1H:
 
         # 判断是否等回调
         wait_for_pullback = False
-        if direction_4h["direction"] == "bullish":
-            if (
-                timing_1h.get("rsi", 50) > 70
-                or close > timing_1h.get("ema21", close) * 1.03
-            ):
-                wait_for_pullback = True
-        elif direction_4h["direction"] == "bearish":
-            if (
-                timing_1h.get("rsi", 50) < 30
-                or close < timing_1h.get("ema21", close) * 0.97
-            ):
-                wait_for_pullback = True
+        rsi = timing_1h.get("rsi")
+        ema21 = timing_1h.get("ema21")
+        if close is not None and math.isfinite(close):
+            if direction_4h["direction"] == "bullish":
+                if (rsi is not None and rsi > 70) or (
+                    ema21 is not None and ema21 > 0 and close > ema21 * 1.03
+                ):
+                    wait_for_pullback = True
+            elif direction_4h["direction"] == "bearish":
+                if (rsi is not None and rsi < 30) or (
+                    ema21 is not None and ema21 > 0 and close < ema21 * 0.97
+                ):
+                    wait_for_pullback = True
 
         # 整理突破信号
         consolidation_breakout = False
@@ -266,8 +276,8 @@ class Strategy4H1H:
             "wait_for_pullback": wait_for_pullback,
             "consolidation_breakout": consolidation_breakout,
             "risk_levels": {
-                "stop_loss": _round_price(sl) if sl else None,
-                "take_profit_1": _round_price(tp1) if tp1 else None,
-                "take_profit_2": _round_price(tp2) if tp2 else None,
+                "stop_loss": _round_price(sl),
+                "take_profit_1": _round_price(tp1),
+                "take_profit_2": _round_price(tp2),
             },
         }

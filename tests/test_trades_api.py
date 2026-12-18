@@ -80,3 +80,90 @@ def test_validation_errors(authed):
     assert authed.post(f"/api/trades/{t['id']}/events", json={"type": "reduce", "price": 1, "qty": 5}).status_code == 400
     assert authed.post(f"/api/trades/{t['id']}/events", json={"type": "open", "price": 1, "qty": 1}).status_code == 400
     assert authed.post("/api/trades/99999/events", json={"type": "note", "note": "x"}).status_code == 404
+
+
+def test_trade_plan_symbol_direction_and_field_validation(authed, monkeypatch):
+    plan = _plan(authed, monkeypatch)
+    # symbol 不在计划中
+    r = authed.post(
+        "/api/trades",
+        json={
+            "plan_id": plan["plan_id"],
+            "symbol": "DOGE/USDT",
+            "direction": "long",
+            "open": {"price": 1, "qty": 1},
+        },
+    )
+    assert r.status_code == 400
+    # 方向与计划不一致（计划是 bullish -> long）
+    r = authed.post(
+        "/api/trades",
+        json={
+            "plan_id": plan["plan_id"],
+            "symbol": "BTC/USDT",
+            "direction": "short",
+            "open": {"price": 100, "qty": 1},
+        },
+    )
+    assert r.status_code == 400
+    # leverage / note 范围
+    assert authed.post(
+        "/api/trades",
+        json={"symbol": "btc/usdt", "direction": "long", "leverage": 201,
+              "open": {"price": 1, "qty": 1}},
+    ).status_code == 400
+    assert authed.post(
+        "/api/trades",
+        json={"symbol": "btc/usdt", "direction": "long", "note": "x" * 501,
+              "open": {"price": 1, "qty": 1}},
+    ).status_code == 400
+
+    ok = authed.post(
+        "/api/trades",
+        json={"plan_id": plan["plan_id"], "symbol": " btc/usdt ", "direction": "long",
+              "open": {"price": 100, "qty": 1}},
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["symbol"] == "BTC/USDT"
+
+
+def test_plan_result_json_contains_plan_id(authed, monkeypatch):
+    plan = _plan(authed, monkeypatch)
+    from database import DatabaseManager
+    from pipeline.runner import DB_PATH
+
+    row = DatabaseManager(DB_PATH).get_trade_plan(plan["plan_id"])
+    import json
+
+    assert json.loads(row["result_json"])["plan_id"] == plan["plan_id"]
+
+
+def test_trade_event_seq_atomic_under_concurrency(authed):
+    t = authed.post(
+        "/api/trades",
+        json={"symbol": "BTC/USDT", "direction": "long", "open": {"price": 100, "qty": 1}},
+    ).json()
+    tid = t["id"]
+    from database import DatabaseManager
+    from pipeline.runner import DB_PATH
+    import threading
+
+    db = DatabaseManager(DB_PATH)
+    state = t["state"]
+    errors = []
+
+    def worker(i):
+        try:
+            db.append_trade_event(tid, {"type": "note", "note": f"n{i}"}, state, {}, "2026-01-01T00:00:00Z")
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(5)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert errors == []
+    events = db.get_trade_events(tid)
+    seqs = [e["seq"] for e in events]
+    assert seqs == list(range(1, len(events) + 1))

@@ -5,84 +5,118 @@
 import json
 import re
 import time
+from datetime import datetime, timedelta, timezone
 
 import pyotp
 
 import auth
 import server
 import storage
-from pipeline import runner
+from database import DatabaseManager
+from pipeline import ai_cache_manager, runner
 
 
-async def _fake_collection():
-    """构造假数据，避免测试依赖外网"""
-    def bars(base, step, n=120, volume=1000.0):
-        out = []
-        ts = 1_700_000_000_000
-        for i in range(n):
-            price = base * (1 + step) ** i
-            out.append([
-                ts + i * 3_600_000,
-                price * 0.999,
-                price * 1.002,
-                price * 0.998,
-                price,
-                volume if i < n - 1 else volume * 2,
-            ])
+def _seed_30m_bars(db, symbol: str, base_price: float, step: float):
+    """写入约 30 天已收盘 30m K 线，保证可聚合出 >=144 根 4H K 线。"""
+    end = datetime.now(timezone.utc).replace(
+        minute=(datetime.now(timezone.utc).minute // 30) * 30,
+        second=0,
+        microsecond=0,
+    )
+    n = 30 * 48
+    start = end - timedelta(minutes=30 * n)
+    rows = []
+    for i in range(n):
+        ts = int((start + timedelta(minutes=30 * i)).timestamp() * 1000)
+        price = base_price * (1 + step) ** i
+        rows.append([
+            ts,
+            price * 0.999,
+            price * 1.002,
+            price * 0.998,
+            price,
+            1000.0 if i < n - 1 else 2000.0,
+        ])
+    db.upsert_klines_30m(symbol, rows)
+
+
+def _patch_pipeline(monkeypatch, symbols=None):
+    symbols = symbols or ["BTC/USDT", "ETH/USDT"]
+    storage.set_config_value("symbols", symbols)
+    db = DatabaseManager(runner.DB_PATH)
+    for symbol, base, step in (
+        ("BTC/USDT", 20000.0, 0.0004),
+        ("ETH/USDT", 2000.0, 0.0003),
+    ):
+        if symbol in symbols:
+            _seed_30m_bars(db, symbol, base, step)
+
+    class FakeCollector:
+        def __init__(self, _db):
+            pass
+
+        async def collect_all_symbols(self):
+            return {
+                "collected_at": datetime.now(timezone.utc).isoformat(),
+                "results": {
+                    s: {
+                        "symbol": s,
+                        "success": True,
+                        "mode": "incremental",
+                        "bars_updated": 0,
+                        "exchange": "fake",
+                    }
+                    for s in symbols
+                },
+                "success_count": len(symbols),
+                "failure_count": 0,
+            }
+
+    async def fake_realtime_tickers(syms):
+        out = {}
+        for s in syms:
+            row = db.conn.execute(
+                "SELECT close FROM klines_30m WHERE symbol = ? ORDER BY open_time DESC LIMIT 1",
+                (s,),
+            ).fetchone()
+            out[s] = {
+                "success": True,
+                "price": float(row["close"]) if row else 100.0,
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "exchange": "fake",
+            }
         return out
 
-    market_data = {
-        "BTC/USDT": {
-            "symbol": "BTC/USDT",
-            "success": True,
-            "ohlcv_4h": bars(20000, 0.004),
-            "ohlcv_1h": bars(20000, 0.002),
-            "funding_rate": 0.0001,
-            "open_interest": 123456.0,
-            "volume_24h": 1e9,
-            "last_price": 60000.0,
-        },
-        "ETH/USDT": {
-            "symbol": "ETH/USDT",
-            "success": True,
-            "ohlcv_4h": bars(2000, -0.002),
-            "ohlcv_1h": bars(2000, -0.001),
-            "funding_rate": 0.0001,
-            "open_interest": 45678.0,
-            "volume_24h": 5e8,
-            "last_price": 2000.0,
-        },
-    }
-    return {
-        "market_data": market_data,
-        "intelligence": {
-            "fed_macro": [{"title": "FOMC holds rates", "tag": "[FED]", "link": "", "published": ""}],
-            "wall_street": [{"title": "ETF inflows", "tag": "[ETF]", "link": "", "published": ""}],
-            "crypto_giants": [{"title": "SEC approves", "tag": "[SEC]", "link": "", "published": ""}],
+    async def fake_intelligence():
+        return {
+            "fed_macro": [{"title": "FOMC holds rates", "tag": "[美联储]", "link": "https://example.com/1", "published": ""}],
+            "wall_street": [{"title": "ETF inflows", "tag": "[ETF]", "link": "https://example.com/2", "published": ""}],
+            "crypto_giants": [{"title": "SEC approves", "tag": "[监管]", "link": "https://example.com/3", "published": ""}],
             "custom": [],
-        },
-        "fear_greed_index": {
+        }
+
+    async def fake_fear_greed():
+        return {
             "today": {"value": 55, "classification": "Greed", "timestamp": "0"},
             "yesterday": {"value": 50, "classification": "Neutral"},
-        },
-        "collected_at": "2026-01-01T00:00:00Z",
-    }
+        }
 
+    async def fake_briefing(intelligence, fear_greed, signals):
+        return {
+            "enabled": True,
+            "macro_and_fed": "美联储维持利率不变",
+            "wall_street_flow": "ETF 资金净流入",
+            "crypto_giants": "MicroStrategy 继续增持",
+            "market_sentiment_label": "贪婪",
+            "coins": {s: f"{s} 分析" for s in signals},
+        }
 
-async def _fake_briefing(intelligence, fear_greed, signals):
-    return {
-        "enabled": True,
-        "macro_and_fed": "美联储维持利率不变",
-        "wall_street_flow": "ETF 资金净流入",
-        "crypto_giants": "MicroStrategy 继续增持",
-        "market_sentiment_label": "贪婪",
-        "coins": {s: f"{s} 分析" for s in signals},
-    }
-
-
-def _patch_pipeline(monkeypatch):
-    monkeypatch.setattr(runner, "run_collection", _fake_collection)
-    monkeypatch.setattr(runner, "generate_briefing", _fake_briefing)
+    monkeypatch.setattr(runner, "KlineCollector", FakeCollector)
+    monkeypatch.setattr(runner, "fetch_realtime_tickers", fake_realtime_tickers)
+    monkeypatch.setattr(runner, "collect_intelligence", fake_intelligence)
+    monkeypatch.setattr(runner, "fetch_fear_greed_index", fake_fear_greed)
+    monkeypatch.setattr(ai_cache_manager, "generate_briefing", fake_briefing)
+    return db
 
 
 # ---------------- 2FA 初始化 ----------------
@@ -210,11 +244,15 @@ def test_masked_api_key_not_overwritten(initialized_client):
     assert storage.get_config_value("llm_api_key") == "sk-1234567890abcdef"
 
 
-def test_config_file_permissions():
-    import os
+def test_config_file_permissions(monkeypatch):
+    calls = []
 
-    mode = oct(os.stat(storage.CONFIG_FILE).st_mode & 0o777)
-    assert mode == "0o600"
+    def fake_chmod(path, mode):
+        calls.append((str(path), mode))
+
+    monkeypatch.setattr(storage.os, "chmod", fake_chmod)
+    storage.save_config(storage.load_config())
+    assert any(path.endswith("system_config.json") and mode == 0o600 for path, mode in calls)
 
 
 # ---------------- 异步刷新与版本号 ----------------
@@ -223,7 +261,7 @@ def test_async_refresh_and_version_bump(initialized_client, monkeypatch):
     client, _ = initialized_client
     _patch_pipeline(monkeypatch)
 
-    assert client.get("/api/signals/status").json()["latest_version"] == 0
+    assert client.get("/api/signals/status").json().get("version", 0) == 0
 
     resp = client.post("/api/signals/refresh")
     assert resp.status_code == 202
@@ -232,21 +270,24 @@ def test_async_refresh_and_version_bump(initialized_client, monkeypatch):
     deadline = time.time() + 30
     while time.time() < deadline:
         status = client.get("/api/signals/status").json()
-        if not status["is_running"] and status["latest_version"] >= 1:
+        if not status["is_running"] and status.get("version", 0) >= 1:
             break
         time.sleep(0.1)
 
     status = client.get("/api/signals/status").json()
     assert status["is_running"] is False
-    assert status["latest_version"] == 1
-    assert status["last_error"] is None
+    assert status.get("version", 0) == 1
 
     data = client.get("/api/signals").json()
     assert data["version"] == 1
     assert "generated_at" in data
     assert "BTC/USDT" in data["signals"]
-    assert data["signals"]["BTC/USDT"]["total_score"] != 0
-    assert data["briefing"]["macro_and_fed"]
+    assert data["signals"]["BTC/USDT"]["direction_4h"]["direction"] in (
+        "bullish", "bearish", "neutral",
+    )
+    assert data["signals"]["BTC/USDT"]["timing_1h"]["close"] > 0
+    assert "ai_analyses" in data and "BTC/USDT" in data["ai_analyses"]
+    assert "realtime" in data["signals"]["BTC/USDT"]
 
     # 第二次刷新 → 版本递增
     resp = client.post("/api/signals/refresh")
@@ -255,7 +296,7 @@ def test_async_refresh_and_version_bump(initialized_client, monkeypatch):
     deadline = time.time() + 30
     while time.time() < deadline:
         status = client.get("/api/signals/status").json()
-        if not status["is_running"] and status["latest_version"] >= 2:
+        if not status["is_running"] and status.get("version", 0) >= 2:
             break
         time.sleep(0.1)
 
@@ -297,7 +338,6 @@ def test_scheduled_skipped_within_30min(initialized_client, monkeypatch):
 
 def test_history_capped_at_100(initialized_client, monkeypatch):
     client, _ = initialized_client
-    _patch_pipeline(monkeypatch)
 
     for i in range(105):
         runner.append_history({"version": i})
@@ -335,8 +375,9 @@ def test_scheduler_job_registered(client):
     from pipeline.scheduler import start_scheduler
 
     scheduler = start_scheduler()
-    job = scheduler.get_job("signal_pipeline")
-    assert job is not None
+    for job_id in ("30m_collection", "1d_aggregation", "morning_report"):
+        assert scheduler.get_job(job_id) is not None
+    job = scheduler.get_job("30m_collection")
     assert "minute" in str(job.trigger) and "*/2" in str(job.trigger)
 
 

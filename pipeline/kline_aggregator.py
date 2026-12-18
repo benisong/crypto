@@ -33,6 +33,7 @@ class KlineAggregator:
             WHERE symbol = ?
               AND open_time >= ?
               AND open_time <= ?
+              AND open_time + 1800000 <= ?
             ORDER BY open_time ASC
         ),
         hourly_agg AS (
@@ -64,10 +65,10 @@ class KlineAggregator:
         """
 
         cursor = self.db.conn.cursor()
-        cursor.execute(query, (symbol, start_time, end_time))
+        cursor.execute(query, (symbol, start_time, end_time, end_time))
         return [dict(row) for row in cursor.fetchall()]
 
-    def aggregate_to_4h(self, klines_1h: List[Dict]) -> List[Dict]:
+    def aggregate_to_4h(self, klines_1h: List[Dict], now_ms: Optional[int] = None) -> List[Dict]:
         """
         1H → 4H 聚合（Python pandas）
         每 4 根 1H K线聚合为 1 根 4H K线
@@ -77,7 +78,7 @@ class KlineAggregator:
 
         df = pd.DataFrame(klines_1h)
         df["timestamp"] = pd.to_datetime(df["open_time"], unit="ms")
-        df.set_index("timestamp", inplace=True)
+        df = df.set_index("timestamp")
         df["bars"] = 1
 
         # 重采样为 4H（只保留 4 根 1H 齐全的完整桶）
@@ -92,6 +93,10 @@ class KlineAggregator:
         df_4h = df.resample("4h", label="left", closed="left").agg(agg_dict)
         df_4h = df_4h[df_4h["bars"] == 4].drop(columns=["bars"])
         df_4h = df_4h.dropna()
+        if now_ms is None:
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        cutoff = pd.to_datetime(now_ms, unit="ms")
+        df_4h = df_4h[df_4h.index + pd.Timedelta(hours=4) <= cutoff]
 
         result = df_4h.reset_index().to_dict("records")
         # 转换 timestamp 回 ms
@@ -176,7 +181,7 @@ class KlineAggregator:
 
             df = pd.DataFrame(klines_1d)
             df["timestamp"] = pd.to_datetime(df["open_time"], unit="ms")
-            df.set_index("timestamp", inplace=True)
+            df = df.set_index("timestamp")
             df_7d = (
                 df.resample("7D")
                 .agg(
@@ -216,7 +221,7 @@ class KlineAggregator:
 
             df = pd.DataFrame(klines_1d)
             df["timestamp"] = pd.to_datetime(df["open_time"], unit="ms")
-            df.set_index("timestamp", inplace=True)
+            df = df.set_index("timestamp")
             df_30d = (
                 df.resample("30D")
                 .agg(
@@ -245,6 +250,94 @@ class KlineAggregator:
 
         else:
             raise ValueError(f"Unsupported period: {period}")
+
+    def get_fallback_ohlcv_from_30m(
+        self, symbol: str, period: str, bars: int = 120
+    ) -> List[List]:
+        """1D 数据为空时的兜底：用最近约 30 天 30m 数据临时聚合日线并重采样。"""
+        if period not in ("1d", "7d", "30d"):
+            return []
+        now = datetime.now(timezone.utc)
+        end_time = int(now.timestamp() * 1000)
+        start_time = int((now - timedelta(days=30)).timestamp() * 1000)
+        rows = self.db.get_klines_30m(symbol, start_time, end_time)
+        if not rows:
+            return []
+
+        grouped = {}
+        for row in reversed(rows):
+            ts = int(row["open_time"])
+            day = (ts // 86400000) * 86400000
+            item = grouped.get(day)
+            if item is None:
+                grouped[day] = {
+                    "open_time": day,
+                    "open": float(row["open"]),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                    "volume": float(row["volume"]),
+                    "count": 1,
+                }
+            else:
+                item["high"] = max(item["high"], float(row["high"]))
+                item["low"] = min(item["low"], float(row["low"]))
+                item["close"] = float(row["close"])
+                item["volume"] += float(row["volume"])
+                item["count"] += 1
+
+        daily = []
+        for day in sorted(grouped):
+            item = grouped[day]
+            if item["count"] < 48:
+                continue
+            daily.append(
+                [
+                    item["open_time"],
+                    item["open"],
+                    item["high"],
+                    item["low"],
+                    item["close"],
+                    item["volume"],
+                ]
+            )
+        if period == "1d":
+            return daily[-bars:]
+
+        if not daily:
+            return []
+        df = pd.DataFrame(
+            daily,
+            columns=["open_time", "open", "high", "low", "close", "volume"],
+        )
+        df["timestamp"] = pd.to_datetime(df["open_time"], unit="ms")
+        df = df.set_index("timestamp")
+        freq = "7D" if period == "7d" else "30D"
+        df_resampled = (
+            df.resample(freq)
+            .agg(
+                {
+                    "open": "first",
+                    "high": "max",
+                    "low": "min",
+                    "close": "last",
+                    "volume": "sum",
+                }
+            )
+            .dropna()
+        )
+        result = df_resampled.reset_index().to_dict("records")
+        return [
+            [
+                int(r["timestamp"].timestamp() * 1000),
+                r["open"],
+                r["high"],
+                r["low"],
+                r["close"],
+                r["volume"],
+            ]
+            for r in result[-bars:]
+        ]
 
     def calculate_trend_indicators(self, ohlcv: List[List]) -> Dict:
         """

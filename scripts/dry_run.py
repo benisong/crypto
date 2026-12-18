@@ -1,78 +1,79 @@
 """
-真实干跑：完整执行一次流水线（访问 Binance / RSS / Alternative.me）
+真实干跑（隔离模式）：使用临时数据目录执行 V2 采集与策略，不触碰生产数据。
 用法：python scripts/dry_run.py
 """
 import asyncio
-import json
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from pipeline.collectors import run_collection  # noqa: E402
-from pipeline.math_engine import generate_signal  # noqa: E402
-from pipeline.runner import atomic_write_json, LATEST_SIGNAL_FILE, get_next_version  # noqa: E402
-from storage import get_config_value  # noqa: E402
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 
-async def main():
-    print("== 步骤 1/3：采集盘面与四维情报 ==")
-    collection = await run_collection()
+def _prepare_config(tmp_dir: Path):
+    prod_config = ROOT / "data" / "system_config.json"
+    if prod_config.exists():
+        shutil.copyfile(prod_config, tmp_dir / "system_config.json")
 
-    ok = [s for s, d in collection["market_data"].items() if d["success"]]
-    failed = [s for s, d in collection["market_data"].items() if not d["success"]]
-    print(f"   盘面成功：{ok}")
-    if failed:
-        print(f"   盘面失败：{failed}")
 
-    intel = collection["intelligence"]
-    for channel, items in intel.items():
-        print(f"   情报[{channel}]：{len(items)} 条")
+async def _run():
+    from database import DatabaseManager
+    from pipeline.kline_collector import KlineCollector
+    from pipeline.kline_aggregator import KlineAggregator
+    from pipeline.strategy_4h1h import Strategy4H1H
+    from pipeline.collectors import collect_intelligence, fetch_fear_greed_index
+    from storage import DATA_DIR, get_config_value
 
-    fg = collection["fear_greed_index"]
-    print(f"   恐慌贪婪指数：{fg.get('today')}")
+    db_path = DATA_DIR / "crypto_signal.db"
+    db = DatabaseManager(db_path)
+    try:
+        print("== 步骤 1/3：采集 30m K 线（临时数据库） ==")
+        collector = KlineCollector(db)
+        collection_result = await collector.collect_all_symbols()
+        print(f"   成功 {collection_result['success_count']} / 失败 {collection_result['failure_count']}")
 
-    print("== 步骤 2/3：四维量化评分 ==")
-    signals = {}
-    for symbol, market_data in collection["market_data"].items():
-        market_data["collected_at"] = collection["collected_at"]
-        sig = generate_signal(
-            symbol,
-            market_data,
-            float(get_config_value("atr_sl_multiplier", 1.5)),
-            float(get_config_value("atr_tp_multiplier", 3.0)),
-            float(get_config_value("max_funding_rate_pct", 0.05)),
-        )
-        signals[symbol] = sig
-        if "error" in sig:
-            print(f"   {symbol}: 失败 - {sig['error']}")
-        else:
-            print(f"   {symbol}: {sig['status']} | 评分 {sig['total_score']} | "
-                  f"价格 {sig['current_price']} | 仓位 {sig['risk_levels']['position_size']}")
+        print("== 步骤 2/3：V2 策略计算 ==")
+        aggregator = KlineAggregator(db)
+        strategy = Strategy4H1H(aggregator)
+        atr_sl = float(get_config_value("atr_sl_multiplier", 1.5))
+        atr_tp = float(get_config_value("atr_tp_multiplier", 3.0))
+        symbols = get_config_value("symbols", ["BTC/USDT", "ETH/USDT", "SOL/USDT"])
+        for symbol in symbols:
+            info = (collection_result.get("results") or {}).get(symbol) or {}
+            if not info.get("success"):
+                print(f"   {symbol}: 采集失败 - {info.get('error', '')}")
+                continue
+            signal = strategy.generate_signal(symbol, atr_sl, atr_tp)
+            if "error" in signal:
+                print(f"   {symbol}: {signal['error']}")
+            else:
+                print(
+                    f"   {symbol}: 4H {signal['direction_4h']['direction']} | "
+                    f"ADX {signal['direction_4h'].get('adx')} | "
+                    f"等待回踩 {signal['wait_for_pullback']}"
+                )
 
-    print("== 步骤 3/3：AI 投研简报 ==")
-    from pipeline.ai_analyst import generate_briefing
+        print("== 步骤 3/3：情报采集（不调用 AI） ==")
+        intelligence = await collect_intelligence()
+        fear_greed = await fetch_fear_greed_index()
+        for channel, items in intelligence.items():
+            print(f"   情报[{channel}]：{len(items)} 条")
+        print(f"   恐慌贪婪指数：{fear_greed.get('today')}")
+        print(f"\n临时目录：{DATA_DIR}")
+    finally:
+        db.close()
 
-    briefing = await generate_briefing(intel, fg, signals)
-    if briefing.get("error"):
-        print(f"   AI 降级：{briefing['error']}")
-    else:
-        print(f"   AI 简报：{briefing.get('macro_and_fed', '')[:60]}...")
 
-    result = {
-        "version": get_next_version(),
-        "generated_at": collection["collected_at"],
-        "signals": signals,
-        "briefing": briefing,
-        "intelligence": intel,
-        "fear_greed": fg,
-    }
-    atomic_write_json(LATEST_SIGNAL_FILE, result)
-    print(f"\n已写入 {LATEST_SIGNAL_FILE}（version={result['version']}）")
-    print(json.dumps({"version": result["version"],
-                      "statuses": {k: v.get("status") for k, v in signals.items()}},
-                     ensure_ascii=False, indent=2))
+def main():
+    with tempfile.TemporaryDirectory(prefix="crypto-dry-run-") as tmp:
+        tmp_dir = Path(tmp)
+        _prepare_config(tmp_dir)
+        os.environ["CRYPTO_DATA_DIR"] = str(tmp_dir)
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
