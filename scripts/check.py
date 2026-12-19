@@ -13,6 +13,8 @@ TARGETS = [
     "auth.py",
     "storage.py",
     "netutil.py",
+    "json_utils.py",
+    "app",
     "pipeline",
     "scripts",
 ]

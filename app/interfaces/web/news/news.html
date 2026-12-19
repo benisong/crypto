@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>数据看板 · Crypto Signal v4.0</title>
+<link rel="stylesheet" href="/news/static/news.css">
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">Crypto Signal <span style="color:#93a0b4;font-weight:500">v4.0 数据看板</span></div>
+  <div class="tabs" id="modeTabs">
+    <button type="button" data-mode="4h">4H 波段</button>
+    <button type="button" data-mode="1h">1H 短线</button>
+  </div>
+  <div class="spacer"></div>
+  <button id="plansBtn" type="button">策略建议</button>
+  <button id="refreshBtn" type="button">↻ 刷新数据</button>
+  <span id="conn" class="pill">连接中…</span>
+  <span id="aiPill" class="pill hidden"></span>
+  <span id="genPill" class="pill hidden"></span>
+</div>
+
+<main>
+  <section class="section">
+    <div class="sec-title">🧮 仓位计算 <span id="calcMode" class="pill"></span><span class="line"></span></div>
+    <div class="card">
+      <div class="form">
+        <label>账户余额 (USDT)<input id="calcBal" type="number" step="0.01" placeholder="1000"></label>
+        <label>杠杆倍数<input id="calcLev" type="number" min="1" max="200" step="1" value="10"></label>
+        <label>单笔占比 (%)<select id="calcPct"><option value="0">自动</option><option value="1">1%</option><option value="1.5">1.5%</option><option value="2">2%</option><option value="2.5">2.5%</option><option value="3">3%</option></select></label>
+      </div>
+      <div class="actions" style="justify-content:flex-start"><button id="calcGo" class="pri" type="button">确定计算（拉取最新数据）</button></div>
+      <div id="calcMsg" class="msg"></div>
+      <div id="calcOut"></div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="sec-title" id="signalsTitle">📈 量化信号<span class="line"></span></div>
+    <div class="grid" id="signalCards"></div>
+  </section>
+
+  <section class="section">
+    <div class="sec-title">📰 四维情报 / 情绪<span class="line"></span></div>
+    <div class="grid" id="intelCards"></div>
+  </section>
+
+  <section class="section">
+    <div class="sec-title">📒 下单记录<span class="line"></span></div>
+    <div class="card"><div id="tradeList" class="msg">暂无记录</div></div>
+  </section>
+</main>
+
+<div id="tradeOverlay" class="overlay hidden"><div class="modal" id="tradeBox"></div></div>
+<div id="backtestOverlay" class="overlay hidden"><div class="modal" id="backtestBox"></div></div>
+<div id="plansOverlay" class="overlay hidden"><div class="modal" id="plansBox"></div></div>
+
+<script src="/news/static/news.js"></script>
+</body>
+</html>

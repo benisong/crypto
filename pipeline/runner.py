@@ -39,6 +39,7 @@ SCHEDULED_MIN_GAP_MINUTES = 30
 
 # 并发控制：保证手动刷新与定时任务不会同时运行
 _start_guard = threading.Lock()
+file_write_lock = threading.RLock()
 pipeline_state = {
     "is_running": False,
     "current_step": "",
@@ -100,18 +101,19 @@ def atomic_write_json(filepath: Path, data: Dict[str, Any]):
     from json_utils import sanitize_json
 
     temp_path = filepath.with_suffix(filepath.suffix + ".tmp")
-    with open(temp_path, "w", encoding="utf-8") as f:
-        json.dump(
-            sanitize_json(data),
-            f,
-            indent=2,
-            ensure_ascii=False,
-            default=_default,
-            allow_nan=False,
-        )
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(temp_path, filepath)
+    with file_write_lock:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            json.dump(
+                sanitize_json(data),
+                f,
+                indent=2,
+                ensure_ascii=False,
+                default=_default,
+                allow_nan=False,
+            )
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, filepath)
 
 
 def append_history(entry: Dict[str, Any]):

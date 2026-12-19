@@ -229,12 +229,24 @@ async def generate_briefing(
             signals_summary += f"\n{symbol}: 数据异常"
             continue
 
-        # 兼容 V2（direction_4h/timing_1h）与旧结构（status/total_score）
-        d4 = signal.get("direction_4h") or {}
+        # 兼容 V2（direction_4h/timing_1h）、v4 1H（direction/timing_1h）与旧结构
+        strategy_mode = signal.get("strategy_mode", "4h")
+        d4 = signal.get("direction_4h") or (signal.get("direction") if strategy_mode == "1h" else None) or {}
         t1 = signal.get("timing_1h") or {}
         if d4 or t1:
             _dir_map = {"bullish": "多头", "bearish": "空头", "neutral": "震荡"}
             status = _dir_map.get(d4.get("direction"), "未知")
+            direction_label = "1H 方向" if strategy_mode == "1h" else "4H 方向"
+            if strategy_mode == "1h":
+                ema_line = (
+                    f"- 1H EMA: EMA9 {_fmt_price(d4.get('ema9'))} / "
+                    f"EMA21 {_fmt_price(d4.get('ema21'))} / EMA55 {_fmt_price(d4.get('ema55'))}"
+                )
+            else:
+                ema_line = (
+                    f"- 4H EMA: EMA21 {_fmt_price(d4.get('ema21'))} / "
+                    f"EMA55 {_fmt_price(d4.get('ema55'))} / EMA144 {_fmt_price(d4.get('ema144'))}"
+                )
             price = t1.get("close", signal.get("current_price"))
             rt = signal.get("realtime") or {}
             rt_pos = rt.get("position") or {}
@@ -260,8 +272,8 @@ async def generate_briefing(
                 )
             signals_summary += f"""
 {symbol}:
-- 4H 方向: {status}（趋势强度 {d4.get('trend_strength', '未知')}, ADX {_fmt_ind(d4.get('adx'), 1)}）
-- 4H EMA: EMA21 {_fmt_price(d4.get('ema21'))} / EMA55 {_fmt_price(d4.get('ema55'))} / EMA144 {_fmt_price(d4.get('ema144'))}
+- {direction_label}: {status}（策略 {strategy_mode}，趋势强度 {d4.get('trend_strength', '未知')}, ADX {_fmt_ind(d4.get('adx'), 1)}）
+{ema_line}
 - 1H RSI: {_fmt_ind(t1.get('rsi'), 1)}（{t1.get('rsi_signal', '')}）
 - 1H MACD柱: {_fmt_macd(t1.get('macd_hist'))}（{t1.get('macd_signal', '')}）
 - 1H 布林带位置: {t1.get('bb_position', '')}（%B {_fmt_ind(t1.get('bb_pct_b'), 2)}）

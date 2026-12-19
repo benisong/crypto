@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 from datetime import datetime, timezone
 
 import pipeline.kline_collector as kc
@@ -51,7 +51,6 @@ def test_fetch_paginated_does_not_stop_on_small_pages(tmp_path, monkeypatch):
         bars = asyncio.run(
             collector._fetch_paginated(exchange, "BTC/USDT", "30m", start_ms, now_ms)
         )
-        # 480 根已收盘 + 1 根当前未完成（被过滤）；单页 100 根不应提前停止
         assert len(bars) == total
         assert all(int(b[0]) + TF_30M <= now_ms for b in bars)
         assert len(exchange.calls) >= 5
@@ -71,7 +70,6 @@ def test_is_cold_start_detects_middle_gap(tmp_path):
         old_ts = recent_ts - 29 * TF_1D
         for ts in (old_ts, recent_ts):
             db.upsert_klines_30m("BTC/USDT", [[ts, 1, 1, 1, 1, 10]])
-        # 旧实现只检查首尾会误判为不冷启动，新实现按覆盖数量/缺口应判定冷启动
         assert collector._is_cold_start("BTC/USDT") is True
     finally:
         db.close()
@@ -100,10 +98,10 @@ def test_backfill_prefers_more_complete_1d_exchange(tmp_path, monkeypatch):
         now = datetime.now(timezone.utc)
         now_ms = int(now.timestamp() * 1000)
         start_1d = now_ms - 1095 * TF_1D
-        start_30m = now_ms - 30 * 48 * TF_30M
+        start_30m = now_ms - 90 * 48 * TF_30M
         exchanges = {
             "binance": FakePageExchange(
-                now_ms, {"1d": (start_1d, 100 + 1), "30m": (start_30m, 1200)}, max_page=1000
+                now_ms, {"1d": (start_1d, 101), "30m": (start_30m, 1200)}, max_page=1000
             ),
             "okx": FakePageExchange(
                 now_ms, {"1d": (start_1d, 220), "30m": (start_30m, 1200)}, max_page=1000
@@ -128,10 +126,12 @@ def test_backfill_fails_when_30m_insufficient(tmp_path, monkeypatch):
         collector = _setup_common(monkeypatch, KlineCollector(db))
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         start_1d = now_ms - 1095 * TF_1D
-        start_30m = now_ms - 30 * 48 * TF_30M
+        start_30m = now_ms - 90 * 48 * TF_30M
         exchanges = {
             "binance": FakePageExchange(
-                now_ms, {"1d": (start_1d, 50), "30m": (start_30m, MIN_30M_BARS_FOR_STRATEGY - 10)}, max_page=1000
+                now_ms,
+                {"1d": (start_1d, 50), "30m": (start_30m, MIN_30M_BARS_FOR_STRATEGY - 10)},
+                max_page=1000,
             )
         }
         monkeypatch.setattr(kc, "exchange_candidates", lambda: ["binance"])

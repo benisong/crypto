@@ -12,7 +12,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def _json_default(o):
@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS metadata (
     updated_at TEXT NOT NULL
 );
 
--- 30 分钟 K 线表（主力数据，保留 30 天）
+-- 30 分钟 K 线表（主力数据，保留 90 天）
 CREATE TABLE IF NOT EXISTS klines_30m (
     symbol TEXT NOT NULL,
     open_time INTEGER NOT NULL,
@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS trade_plans (
     created_at TEXT NOT NULL,
     signal_version INTEGER,
     planner_version TEXT NOT NULL,
+    strategy_mode TEXT NOT NULL DEFAULT '4h',
     balance REAL NOT NULL,
     leverage REAL NOT NULL,
     margin_pct REAL NOT NULL,
@@ -164,6 +165,52 @@ CREATE TABLE IF NOT EXISTS trade_events (
     created_at TEXT NOT NULL,
     UNIQUE(trade_id, seq)
 );
+
+-- 衍生品快照（资金费率/OI/多空比，测试版）
+CREATE TABLE IF NOT EXISTS derivative_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL,
+    exchange TEXT,
+    ts TEXT NOT NULL,
+    funding_rate REAL,
+    funding_rate_pct REAL,
+    open_interest REAL,
+    open_interest_change_pct REAL,
+    long_short_ratio REAL,
+    long_short_ratio_change_pct REAL,
+    available INTEGER NOT NULL DEFAULT 0,
+    errors_json TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_derivative_snapshots_symbol_ts
+    ON derivative_snapshots(symbol, ts);
+
+-- AI 分析后台队列
+CREATE TABLE IF NOT EXISTS ai_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    result_json TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    UNIQUE(version, mode, symbol)
+);
+CREATE INDEX IF NOT EXISTS idx_ai_jobs_version_status
+    ON ai_jobs(version, mode, status);
+
+-- 回测缓存（30 分钟 TTL）
+CREATE TABLE IF NOT EXISTS backtest_cache (
+    cache_key TEXT PRIMARY KEY,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_backtest_cache_expires
+    ON backtest_cache(expires_at);
 """
 
 
@@ -177,8 +224,16 @@ def _migrate_v4(conn: sqlite3.Connection):
         conn.execute("ALTER TABLE signal_snapshots ADD COLUMN result_json TEXT")
 
 
+def _migrate_v5(conn: sqlite3.Connection):
+    if not _column_exists(conn, "trade_plans", "strategy_mode"):
+        conn.execute(
+            "ALTER TABLE trade_plans ADD COLUMN strategy_mode TEXT NOT NULL DEFAULT '4h'"
+        )
+
+
 MIGRATIONS = [
     (4, _migrate_v4),
+    (5, _migrate_v5),
 ]
 
 
@@ -394,9 +449,9 @@ class DatabaseManager:
         return [dict(row) for row in cursor.fetchall()]
 
     def cleanup_expired_data(self) -> Dict[str, int]:
-        """清理过期数据（30m: 30天，1d: 1095天，AI缓存: 过期）"""
+        """清理过期数据（30m: 90天，1d: 1095天，AI缓存与回测缓存: 过期）"""
         now = datetime.now(timezone.utc)
-        cutoff_30d = int((now - timedelta(days=30)).timestamp() * 1000)
+        cutoff_30d = int((now - timedelta(days=90)).timestamp() * 1000)
         cutoff_1095d = int((now - timedelta(days=1095)).timestamp() * 1000)
         now_iso = now.isoformat()
 
@@ -411,6 +466,8 @@ class DatabaseManager:
 
             cursor.execute("DELETE FROM ai_cache WHERE expires_at < ?", (now_iso,))
             deleted_cache = cursor.rowcount
+
+            cursor.execute("DELETE FROM backtest_cache WHERE expires_at < ?", (now_iso,))
 
         # VACUUM 必须在事务之外执行：SQLite 禁止在事务内 VACUUM
         # (原代码把 VACUUM 放在 transaction 块内 -> "cannot VACUUM from within a transaction")
@@ -459,17 +516,18 @@ class DatabaseManager:
             cur = conn.execute(
                 """
                 INSERT INTO trade_plans (
-                    created_at, signal_version, planner_version,
+                    created_at, signal_version, planner_version, strategy_mode,
                     balance, leverage, margin_pct, decision,
                     symbol, direction, entry_type, live_price, entry_price,
                     stop_loss, take_profit_1, take_profit_2, margin, qty, max_loss,
                     live_prices_json, result_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 (
                     plan["created_at"],
                     plan.get("signal_version"),
                     plan["planner_version"],
+                    plan.get("strategy_mode", "4h"),
                     inp["balance"],
                     inp["leverage"],
                     inp["margin_pct"],

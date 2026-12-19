@@ -1,5 +1,17 @@
 # 前端与 API 对接文档（SCHEMA.md）
 
+> **v4.0 更新摘要**
+>
+> - `latest_signal.json` 增加 `strategies: { "4h": {signals, ai_analyses, ai_status}, "1h": {...} }`；旧 `signals` / `ai_analyses` 保留并等同 `strategies["4h"]`
+> - `/api/signals/status` 增加 `ai_queue`（pending/running/done/error/current）与 `active_engine`
+> - `POST /api/plans/compute` 改为快速刷新当前策略模式（请求增加 `strategy: "4h"|"1h"`），返回 `{plan, signal_doc, refreshed_at, refresh_status}`；**不写数据库/信号/计划**，仅保存交易时写 `trade_plans`
+> - 新增 `GET /api/plans?start_date=&end_date=`（UTC+8 日期范围，仅有关联 trades 的计划）
+> - 新增 `POST /api/plans/{plan_id}/backtest`（30m 单笔回测，30 分钟服务端缓存，结果状态含 `tp1/sl/uncertain/unfilled/open/data_not_ready`）
+> - `POST /api/trades` 可携带 `plan` + `plan_created_at`，原子写入 `trade_plans` + `trades` + 首条事件
+> - 配置新增 `plan_rules_1h`、`enable_derivatives`、`derivatives_veto_enabled`、`engine_mode`
+> - `klines_30m` 保留/回填期限改为 90 天；1D 保留 1095 天
+> - 调度：每小时 `HH:01`、1D `00:00`、早报 `00:15` UTC
+
 本文档描述当前版本的接口、`data/latest_signal.json` 结构、状态值与对接约定，语言统一中文。
 
 > 除 `/health`、`/manage-panel` 和 `/api/auth/*` 中初始化/登录相关接口外，其余接口均受 2FA Cookie 保护。
@@ -70,6 +82,8 @@
 | GET | `/api/signals/periods?symbol=&period=` | 多周期 K 线与指标，见 §5 |
 | POST | `/api/signals/analyze` | 按需分析，body `{symbol, period}`，见 §6 |
 | GET | `/api/morning-report?date=YYYY-MM-DD` | 每日早报；未找到 404；日期非法 400 |
+| GET | `/api/plans?start_date=&end_date=` | UTC+8 日期范围查询已保存且有交易关联的系统计划 |
+| POST | `/api/plans/{plan_id}/backtest` | 单笔 30m 回测（body 可选 `{symbol}`；服务端缓存 30 分钟） |
 
 ### 仓位与交易
 
@@ -494,3 +508,118 @@ setInterval(async () => {
 }, 5000);
 </script>
 ```
+
+---
+
+## 10. v4.0 双策略、快速刷新与回测补充
+
+### 10.1 信号结构
+
+- `latest_signal.json` 顶层新增 `strategies.4h` / `strategies.1h`，各自包含 `signals`、`ai_analyses`、`ai_status`
+- 1H 信号结构：`signal.strategy_mode="1h"`、`signal.direction`（含 `direction/ema9/ema21/ema55/adx/atr/trend_strength/structure/reasons`）、`timing_1h`、`risk_levels`、`derivatives`（测试版，可能 `available:false`）
+- `signal.derivatives` 字段（测试版）：`available/exchange/ts/funding_rate/funding_rate_pct/open_interest/open_interest_change_pct/long_short_ratio/crowding_label/errors`
+- AI 状态：`ai_status[mode][symbol]` 取值 `pending/running/done/error/skipped`
+- 快速刷新后 `signal_doc.quick_refreshed_at` 与 `ai_stale: true` 表示该文档信号已刷新但 AI 仍是旧结果
+
+### 10.2 快速刷新计算
+
+`POST /api/plans/compute`
+
+请求：
+
+```json
+{ "balance": 1000, "leverage": 10, "margin_pct": 0, "strategy": "1h" }
+```
+
+响应：
+
+```jsonc
+{
+  "plan": {
+    "plan_id": null,
+    "source": "quick_refresh",
+    "strategy_mode": "1h",
+    "created_at": "2026-12-20T01:00:00Z",
+    "decision": "trade",
+    "best": { "...": "..." },
+    "candidates": [],
+    "inputs": { "balance": 1000, "leverage": 10, "margin_pct": 0 }
+  },
+  "signal_doc": { "...": "合并后的最新页面信号，未落盘" },
+  "refreshed_at": "2026-12-20T01:00:00Z",
+  "refresh_status": "ok"
+}
+```
+
+- 不写 `latest_signal.json` / `signal_snapshots` / `klines_30m` / `trade_plans`
+- 等待正在运行的每小时流水线最多 180 秒，超时 409
+- 部分实时价失败币种标 `no_realtime`；全部失败或 K 线刷新失败返回 503
+- 页面刷新后会回到最近一次已落盘信号
+
+### 10.3 保存交易（系统计划 + 实际成交原子写入）
+
+`POST /api/trades` 可携带：
+
+```jsonc
+{
+  "symbol": "BTC/USDT",
+  "direction": "long",
+  "leverage": 10,
+  "note": "...",
+  "open": { "price": 100, "qty": 1, "stop_loss": 97, "take_profit_1": 106, "take_profit_2": 109, "fee": 0.1 },
+  "plan": { "...快速刷新返回的 plan..." },
+  "plan_created_at": "2026-12-20T01:00:00Z"
+}
+```
+
+- 系统原始计划写入 `trade_plans`（`created_at` 使用 `plan_created_at`，`strategy_mode` 记录模式，`result_json` 含 `source/plan_id`）
+- 实际成交写入 `trades` / `trade_events`；任一步失败整体回滚
+- 兼容旧调用方式：直接传 `plan_id`（已有计划）
+
+### 10.4 回测
+
+`GET /api/plans?start_date=2026-12-20&end_date=2026-12-20`
+
+- 日期按 UTC+8 解释，仅返回 `trade_plans.decision="trade"` 且关联存在 `trades` 记录的计划
+
+`POST /api/plans/{plan_id}/backtest` body 可选 `{ "symbol": "BTC/USDT" }`
+
+返回：
+
+```jsonc
+{
+  "cached": false,
+  "expires_at": "2026-12-20T01:30:00Z",
+  "result": {
+    "plan_id": 12,
+    "symbol": "BTC/USDT",
+    "strategy_mode": "1h",
+    "direction": "bullish",
+    "entry_type": "limit",
+    "status": "tp1",             // tp1 / sl / uncertain / unfilled / open / data_not_ready / error
+    "filled": true,
+    "fill_elapsed_minutes": 15.0,
+    "entry_price": 100.0,
+    "exit_price": 106.0,
+    "exit_elapsed_minutes": 45.0,
+    "r_multiple": 1.5,
+    "mae_pct": 1.2,
+    "mae_amount": 1.2,
+    "mae_r": 0.4,
+    "scenarios": [],
+    "message": "",
+    "cached": false
+  }
+}
+```
+
+规则：30m K 线；从计划创建后的下一根完整 30m 开始扫描；市价单按计划入场价立即成交；限价单触价成交；先触 SL / TP1；同根 30m 同时触及 SL/TP1 返回 `uncertain` 并列出两种 `scenarios`；忽略手续费/滑点/强平；DB 最新 30m 未覆盖当前应有时返回 `data_not_ready` 且不缓存；缓存 TTL 30 分钟。
+
+### 10.5 配置新增
+
+`GET/POST /api/admin/config` 返回/接受：
+
+- `plan_rules_1h`
+- `enable_derivatives`（默认 true）
+- `derivatives_veto_enabled`（默认 false）
+- `engine_mode`（`auto` / `v4` / `legacy`，重启生效）

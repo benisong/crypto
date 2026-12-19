@@ -32,6 +32,11 @@ DEFAULT_CONFIG = {
     "custom_rss_feeds": [],
     # 备用行情源（默认空 = 只用 Binance 永续）。本地网络被 Binance 拒绝时可填 ["okx"]
     "market_fallback_exchanges": [],
+    # v4.0：引擎切换与 1H 策略/衍生品配置
+    "engine_mode": "auto",
+    "plan_rules_1h": {},
+    "enable_derivatives": True,
+    "derivatives_veto_enabled": False,
 }
 
 

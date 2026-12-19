@@ -1,6 +1,6 @@
 # Crypto Signal Backend
 
-> 当前版本：**v3.0sp**
+> 当前版本：**v4.0**
 
 个人私用的无头加密货币量化信号、仓位试算与下单记录系统。不包含独立看盘前端，提供：
 
@@ -12,19 +12,18 @@
 
 ## 特性
 
-- 零 `.env` 配置：所有配置持久化在 `data/system_config.json`（权限 `0o600`，原子写入）
-- 纯字符串 2FA：首次访问管理面���展示 Base32 密钥，绑定验证器后完成初始化
-- 4H + 1H 策略：4H 定方向（EMA21/55/144 + ADX + ATR），1H 找时机（RSI/MACD/布林带）
-- 数据采集：30m 主数据 + 1D 长期数据（3 年），支持 `binance → okx` 等候选交易所回退
-- 数据质量门禁：回填过滤未完成 K 线；采集失败或 K 线过期（>3 小时）输出 `stale_data`；实时价失败输出 `no_realtime`
-- 四维情报：美联储宏观 / 华尔街机构 / 加密巨头监管 / 自定义 RSS，RSS 链接仅保留 http/https
-- AI 投研简报：OpenAI 兼容流式接口 + 严格提示词；当前不做 AI 缓存，每次刷新直接调用
-- 仓位试算：后端按实时价校验止损/止盈与盈亏比，计算保证金/数量/最大亏损，每次试算落库
-- 下单记录：事件流记录开仓、加仓、减仓、平仓、改止损/止盈、费用、备注，并计算计划偏差
-- 定时任务：每 2 小时采集；每日 UTC 00:00 1D 聚合；每日 UTC 00:05 早报；冲突延迟 10 分钟最多重试一次
-- 日志：`DATA_DIR/app.log`，5MB × 3 轮转；管理接口只返回最后 50 行
-- 部署：Docker + 本地 nginx 反代 + Cloudflare 全程 HTTPS；服务只监听 `127.0.0.1:8000`
-- 测试：pytest 全链路测试 + 外部请求全 mock + 临时数据库隔离
+- **OOD 分层架构 + 渐进绞杀**：`app/domain`（dataclass/Protocol）、`app/adapters`、`app/services`、`app/interfaces`；`server.py`/`news.py` 保留为入口薄壳
+- **引擎智能切换**：`engine_mode = legacy / v4 / auto`（环境变量 `CRYPTO_ENGINE_MODE` 优先）；`auto` 启动失败自动回退 legacy；两引擎共享同一数据库与 data 目录
+- **双策略模式**：4H 波段（EMA21/55/144+ADX+1H 时机）与纯 1H 短线（EMA9/21/55+ADX+RSI/MACD/BOLL+ATR）；`/news` 顶部 1H/4H 切换，默认 4H 并记忆选择
+- **独立规则**：`plan_rules`（4H）与 `plan_rules_1h`（1H）；4H 与 1H 强反向时仅提示“趋势冲突”，1H/衍生品保护多空对称
+- **衍生品测试版**：资金费率 + OI（可选多空比），失败不阻塞；`derivative_snapshots` 落库；默认仅展示+软评分，`derivatives_veto_enabled` 默认关闭
+- **每小时调度**：`HH:01` 数据+双策略；1D 聚合 `00:00`；早报 `00:15`（不再重跑流水线，只读取最近成功流水线和已完成 AI 结果）
+- **AI 持久队列**：`ai_jobs` 单 worker，同版本先 4H 全部币种再 1H；状态 `pending/running/done/error`；重启未完成任务标 error 等下次整点重新入队
+- **单笔策略回测**：以已保存的系统原始计划为基准，用 30m K 线回放；TP1/SL、同根不确定、未成交/进行中、MAE；服务端 30 分钟缓存
+- **点击计算快速刷新**：拉取最新 30m K 线（仅内存）+ 实时价 + 只重算当前模式，不写数据库/信号/计划；保留旧 AI 并标注；仅在保存交易时原子写入 `trade_plans` + `trades`
+- **碎片/泄露防护**：管理配置接口只返回白名单字段；配置原子写；日志 5MB×3 轮转；JSON NaN/Infinity 清洗
+- **前端模块化**：`/news` 的 HTML/CSS/JS 拆分到 `app/interfaces/web/news/`
+- **测试**：外网全 mock + 架构约束测试（domain 不得 import 基础设施）+ 临时数据库隔离
 
 ## 快速开始（本地）
 
@@ -79,32 +78,27 @@ chmod +x deploy.sh
 
 ```
 .
-├── server.py                 # FastAPI 网关 + 内嵌管理面板
-├── news.py                   # /news 看板 + /news/history
-├── auth.py                   # 2FA 初始化 / 登录 / 会话
-├── storage.py                # 配置中心（原子写/update_config）
-├── database.py               # SQLite：K 线、缓存、快照、计划、交易、迁移
+├── app/                      # v4.0 OOD 实现
+│   ├── bootstrap.py          # 组合根 / engine_mode 切换 / auto 回退
+│   ├── config.py             # 配置与引擎模式
+│   ├── container.py          # 手工依赖注入
+│   ├── domain/               # dataclass 模型、Protocol、策略、服务
+│   ├── adapters/             # 交易所、衍生品、SQLite 仓储、AI、market data
+│   ├── interfaces/           # FastAPI 路由、模块化 /news 前端
+│   ├── scheduler/            # HH:01 / 00:00 / 00:15 UTC 调度
+│   └── legacy/               # v3.0sp 实现（保留一个版本周期用于回滚）
+├── server.py                 # 入口薄壳：server:app
+├── news.py                   # 入口薄壳：news:app
+├── auth.py                   # 2FA 会话（兼容包装）
+├── storage.py                # 配置中心（兼容包装）
+├── database.py               # SQLite + 版本化迁移（SCHEMA_VERSION=5）
 ├── json_utils.py             # NaN/Infinity 清洗
 ├── netutil.py                # 代理/httpx 辅助
-├── pipeline/
-│   ├── exchanges.py          # 交易所候选、symbol 解析
-│   ├── kline_collector.py    # 30m/1D 采集、分页���填、交易所回退、冷却
-│   ├── kline_aggregator.py   # 30m→1H→4H 聚合、多周期查询、兜底聚合
-│   ├── freshness.py          # K 线新鲜度检查
-│   ├── realtime.py           # 实时参照价块
-│   ├── strategy_4h1h.py      # 4H+1H 策略
-│   ├── math_engine.py        # 指标计算（EMA/RSI/MACD/BOLL/ATR/ADX）
-│   ├── position_planner.py   # 仓位试算规则与计算
-│   ├── trade_ledger.py       # 交易事件流与偏差
-│   ├── ai_analyst.py         # LLM 调用与提示词
-│   ├── ai_cache_manager.py   # AI 分析与早报（无缓存）
-│   ├── runner.py             # 流水线编排/并发/版本/历史
-│   ├── scheduler.py          # 定时任务与冲突重试
-│   └── collectors.py         # 实时价、RSS 情报、恐慌贪婪指数
+├── pipeline/                 # 遗留兼容包装 + 采集/指标/策略辅助模块
 ├── scripts/
 │   ├── dry_run.py            # 隔离临时目录干跑
 │   └── check.py              # pytest + compileall 本地校验
-├── tests/                    # pytest 测试（全 mock 外网）
+├── tests/                    # pytest（旧 v3 回归在 legacy 引擎，新功能测 v4）
 ├── docs/
 │   ├── ARCHITECTURE.md       # 架构与模块说明
 │   └── superpowers/plans/    # 实施计划
@@ -129,14 +123,16 @@ chmod +x deploy.sh
 | GET | `/api/admin/logs` | 最近 50 行日志 |
 | POST | `/api/admin/reset-totp` | 验证动态码后重置 2FA |
 | POST | `/api/signals/refresh` | 异步刷新，返回 202 |
-| GET | `/api/signals/status` | `is_running` / `current_step` / `version` / `latest_version` / `last_error` |
-| GET | `/api/signals` | 完整最新信号 |
+| GET | `/api/signals/status` | `is_running` / `current_step` / `version` / `latest_version` / `last_error` / `ai_queue` |
+| GET | `/api/signals` | 完整最新信号（`strategies.4h` / `strategies.1h` + 旧字段兼容） |
 | GET | `/api/signals/schema` | 返回 SCHEMA.md |
 | GET | `/api/signals/periods` | 多周期 OHLCV + 指标（含 `data_status`/`bars_count`/`warning`） |
 | POST | `/api/signals/analyze` | 按需 AI 分析（与主流水线一致，无缓存） |
 | GET | `/api/morning-report` | 每日早报（`date=YYYY-MM-DD`） |
-| POST | `/api/plans/compute` | 仓位试算并落库 |
-| POST | `/api/trades` | 记录实际开仓 |
+| POST | `/api/plans/compute` | 快速刷新当前模式并计算临时仓位计划（不落盘） |
+| GET | `/api/plans?start_date=&end_date=` | UTC+8 日期范围查询已保存且有交易关联的系统计划 |
+| POST | `/api/plans/{id}/backtest` | 单笔 30m 回测（30 分钟服务端缓存） |
+| POST | `/api/trades` | 保存实际开仓（可携带系统原始计划，原子写 trade_plans+trades） |
 | POST | `/api/trades/{id}/events` | 追加交易事件 |
 | GET | `/api/trades` | 交易列表 |
 | GET | `/api/trades/{id}` | 交易详情（含事件） |
@@ -164,7 +160,11 @@ chmod +x deploy.sh
 - `max_funding_rate_pct`
 - `custom_rss_feeds`：`[{url, tag}]`
 - `market_fallback_exchanges`：例如 `["okx"]`
-- `plan_rules`：仓位规则覆盖（可在管理面板编辑）
+- `plan_rules`：4H 仓位规则覆盖（可在管理面板编辑）
+- `plan_rules_1h`：1H 短线仓位规则覆盖（可在管理面板编辑）
+- `enable_derivatives`：衍生品测试版开关（默认 true）
+- `derivatives_veto_enabled`：拥挤度否决开关（默认 false）
+- `engine_mode`：`auto` / `v4` / `legacy`（重启生效；环境变量 `CRYPTO_ENGINE_MODE` 优先）
 
 ## 备用行情源
 

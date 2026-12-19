@@ -28,9 +28,14 @@ def test_deploy_script_fails_when_health_check_timeout():
 
 
 def test_news_page_has_frontend_safety_and_state_helpers():
-    html = (ROOT / "news.py").read_text(encoding="utf-8")
-    assert "function safeUrl" in html
-    assert "safeUrl(it.link)" in html
-    assert "function resetTransientState" in html
-    assert 's.status==="stale_data"' in html
-    assert "resp.warning" in html
+    legacy_html = (ROOT / "app" / "legacy" / "news_v3.py").read_text(encoding="utf-8")
+    assert "function safeUrl" in legacy_html
+    assert "safeUrl(it.link)" in legacy_html
+    assert "function resetTransientState" in legacy_html
+    assert 's.status==="stale_data"' in legacy_html
+    assert "resp.warning" in legacy_html
+
+    v4_js = (ROOT / "app" / "interfaces" / "web" / "news" / "static" / "news.js").read_text(encoding="utf-8")
+    assert "strategies" in v4_js and "/api/plans/compute" in v4_js
+    assert (ROOT / "app" / "interfaces" / "web" / "news" / "news.html").exists()
+    assert (ROOT / "app" / "interfaces" / "web" / "news" / "static" / "news.css").exists()

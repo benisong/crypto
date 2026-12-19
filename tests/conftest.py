@@ -5,6 +5,8 @@ import tempfile
 # 必须在导入 server/storage 之前设置，隔离测试数据目录
 _TEST_DATA_DIR = tempfile.mkdtemp(prefix="crypto-signal-test-")
 os.environ["CRYPTO_DATA_DIR"] = _TEST_DATA_DIR
+# 旧 v3 回归测试运行在 legacy 引擎；新 v4 测试通过 create_app(mode="v4") 单独验证
+os.environ.setdefault("CRYPTO_ENGINE_MODE", "legacy")
 
 # 测试时不访问外网代理
 for _var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):

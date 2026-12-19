@@ -1,6 +1,22 @@
 # 系统架构与模块说明
 
-> 当前版本：**v3.0sp**
+> 当前版本：**v4.0**（OOD 渐进绞杀重构）
+
+## 0. v4.0 OOD 架构
+
+- **入口**：`server.py` / `news.py` 为薄壳，调用 `app.bootstrap.create_app(include_news=...)`；保留 `server:app` 与 `news:app`
+- **引擎切换**：`engine_mode = legacy / v4 / auto`（环境变量 `CRYPTO_ENGINE_MODE` 优先）；`auto` 先尝试 v4，初始化失败回退 legacy；同一时刻只运行一套 scheduler/AI worker
+- **分层**：
+  - `app/domain`：dataclass 领域模型、`typing.Protocol` 接口、纯策略/规则/服务；禁止 import FastAPI/starlette/pydantic/sqlite3/ccxt/httpx/apscheduler/storage/database 等基础设施
+  - `app/adapters`：ccxt 交易所、衍生品、SQLite 仓储、AI 客户端、内存行情聚合
+  - `app/domain/services`：双策略流水线、快速刷新、仓位计划、交易保存、回测、AI 队列、早报/维护
+  - `app/interfaces/http/routers`：薄路由；`app/interfaces/web/news/`：模块化 HTML/CSS/JS
+  - `app/legacy`：v3.0sp 旧实现，保留一个版本周期用于回滚；与 v4 共用同一 DB 和 data 目录
+- **配置默认值**：`app/domain/rules.py`；`app/config.py` 负责从存储读取配置
+- **数据库迁移**：`SCHEMA_VERSION=5`，新增 `trade_plans.strategy_mode`、`derivative_snapshots`、`ai_jobs`、`backtest_cache`
+- **调度（UTC）**：小时流水线 `HH:01`、1D 聚合 `00:00`、早报 `00:15`；小时任务遇占用 10 分钟后最多重试一次
+- **AI 队列**：持久化 `ai_jobs`，单 worker，同版本先 4H 全部币种再 1H；服务重启未完成任务标 error，等下次整点重新入队
+- **前端**：`/news` 支持 1H/4H 切换（默认 4H、localStorage 记忆）、AI 状态、衍生品测试版展示、策略建议日期查询、单笔回测弹窗、快速刷新计算与保存交易
 
 ## 1. 总览
 
