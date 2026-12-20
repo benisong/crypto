@@ -76,7 +76,7 @@ def test_derivative_provider_fetches_contract_symbol(monkeypatch):
 
         def fetch_open_interest(self, symbol):
             seen.append(("oi", symbol))
-            return {"openInterest": 123.0}
+            return {"openInterestAmount": 123.0, "openInterestValue": 456789.0}
 
     monkeypatch.setattr(exchanges, "make_exchange", lambda name, timeout=None: FakeExchange())
     snap = CcxtDerivativeProvider().fetch("BTC/USDT")

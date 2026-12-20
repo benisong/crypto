@@ -60,7 +60,12 @@ class CcxtDerivativeProvider:
 
             try:
                 oi = exchange.fetch_open_interest(resolved)
-                oi_value = (oi or {}).get("openInterest")
+                oi_data = oi or {}
+                oi_value = oi_data.get("openInterest")
+                if oi_value is None:
+                    oi_value = oi_data.get("openInterestAmount")
+                if oi_value is None:
+                    oi_value = oi_data.get("openInterestValue")
                 if oi_value is not None:
                     snap.open_interest = float(oi_value)
                     got = True
