@@ -30,6 +30,11 @@ DEFAULT_DERIVATIVES_CONFIG: Dict[str, Any] = {
     "funding_rate_low_pct": -0.05,
     "oi_change_high_pct": 3.0,
     "crowding_enabled": True,
+    "divergence_enabled": True,
+    "basis_extreme_pct": 0.5,
+    "price_change_high_pct": 3.0,
+    "oi_change_24h_high_pct": 10.0,
+    "volume_ratio_high": 5.0,
 }
 
 

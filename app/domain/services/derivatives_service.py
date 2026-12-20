@@ -1,7 +1,36 @@
 """Derivatives beta service: collect metrics, store snapshots, compute crowding label."""
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from app.domain.rules import merge_derivatives_config
+
+
+def compute_divergence_warnings(snapshot, cfg: Dict[str, Any]) -> List[str]:
+    warnings: List[str] = []
+    basis = snapshot.basis_pct
+    price = snapshot.perp_change_24h_pct
+    oi = snapshot.open_interest_change_24h_pct
+    ratio = snapshot.volume_ratio
+
+    basis_extreme = float(cfg.get("basis_extreme_pct", 0.5))
+    price_high = float(cfg.get("price_change_high_pct", 3.0))
+    oi_high = float(cfg.get("oi_change_24h_high_pct", 10.0))
+    ratio_high = float(cfg.get("volume_ratio_high", 5.0))
+
+    if basis is not None and abs(basis) >= basis_extreme:
+        if basis > 0:
+            warnings.append(f"永续溢价极端（基差 {basis:.2f}%）：谨慎追多")
+        else:
+            warnings.append(f"永续贴水极端（基差 {basis:.2f}%）：谨慎追空")
+    if price is not None and oi is not None:
+        if price >= price_high and oi >= oi_high and ratio is not None and ratio >= ratio_high:
+            warnings.append("杠杆推动上涨：现货量能未同步放大，谨慎追多")
+        if price >= price_high and oi <= -oi_high:
+            warnings.append("空头回补上涨：OI 下降，趋势持续性存疑")
+        if price <= -price_high and oi >= oi_high:
+            warnings.append("下跌伴随 OI 上升：新增空头，注意逼空")
+        if price <= -price_high and oi <= -oi_high:
+            warnings.append("下跌伴随 OI 下降：多头去杠杆")
+    return warnings
 
 
 class DerivativeService:
@@ -32,6 +61,9 @@ class DerivativeService:
             pass
 
         data = snapshot.to_dict()
+        if snapshot.available and cfg.get("divergence_enabled", True):
+            snapshot.divergence_warnings = compute_divergence_warnings(snapshot, cfg)
+            data["divergence_warnings"] = snapshot.divergence_warnings
         label = "neutral"
         if snapshot.available and cfg.get("crowding_enabled", True):
             funding_pct = snapshot.funding_rate_pct

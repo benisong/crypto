@@ -82,6 +82,62 @@ def test_derivative_service_partial_and_crowding():
     assert data2["crowding_label"] is None
 
 
+def test_derivative_divergence_warnings_and_disable():
+    class Repo:
+        def latest_open_interest(self, symbol, exchange=None):
+            return None
+
+        def save(self, snap):
+            pass
+
+    class Provider:
+        def __init__(self, snap):
+            self.snap = snap
+
+        def fetch(self, symbol, exchange_name=None):
+            return self.snap
+
+    def run(snap, cfg=None):
+        svc = DerivativeService(Provider(snap), Repo(), config_provider=lambda: cfg or {})
+        return svc.collect("BTC/USDT", "binance")
+
+    base = dict(
+        symbol="BTC/USDT", exchange="binance", ts="2026-01-01T00:00:00Z",
+        available=True, funding_rate=0.0001, funding_rate_pct=0.01,
+        open_interest=100.0,
+    )
+
+    leverage = run(DerivativeSnapshot(
+        **base, perp_change_24h_pct=5.0, open_interest_change_24h_pct=12.0,
+        volume_ratio=6.0, basis_pct=0.1,
+    ))
+    assert any("杠杆推动上涨" in w for w in leverage["divergence_warnings"])
+
+    short_cover = run(DerivativeSnapshot(
+        **base, perp_change_24h_pct=5.0, open_interest_change_24h_pct=-12.0,
+    ))
+    assert any("空头回补" in w for w in short_cover["divergence_warnings"])
+
+    new_short = run(DerivativeSnapshot(
+        **base, perp_change_24h_pct=-5.0, open_interest_change_24h_pct=12.0,
+    ))
+    assert any("新增空头" in w for w in new_short["divergence_warnings"])
+
+    unwind = run(DerivativeSnapshot(
+        **base, perp_change_24h_pct=-5.0, open_interest_change_24h_pct=-12.0,
+    ))
+    assert any("多头去杠杆" in w for w in unwind["divergence_warnings"])
+
+    basis = run(DerivativeSnapshot(**base, basis_pct=0.8))
+    assert any("永续溢价极端" in w for w in basis["divergence_warnings"])
+
+    disabled = run(DerivativeSnapshot(**base, basis_pct=0.8), {"divergence_enabled": False})
+    assert disabled["divergence_warnings"] == []
+
+    missing = run(DerivativeSnapshot(**base, perp_change_24h_pct=5.0))
+    assert missing["divergence_warnings"] == []
+
+
 def _insert_plan(db, created_at, symbol="BTC/USDT", direction="bullish", entry_type="market",
                  entry=100.0, sl=97.0, tp1=106.0, strategy_mode="4h", with_trade=True):
     plan = {
