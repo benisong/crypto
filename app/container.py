@@ -67,6 +67,7 @@ class AppContainer:
             self.clock,
             config_provider=get_config_value,
             latest_file=LATEST_SIGNAL_FILE,
+            derivative_service=self.derivative_service,
         )
         self.trade_service = TradeService(self.db)
         self.maintenance_service = MaintenanceService(self.db, config_provider=get_config_value)

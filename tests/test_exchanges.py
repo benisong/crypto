@@ -1,8 +1,14 @@
 import asyncio
 
+import pytest
+
 import pipeline.collectors as collectors
 import storage
-from pipeline.exchanges import exchange_candidates, resolve_symbol
+from pipeline.exchanges import (
+    exchange_candidates,
+    resolve_derivative_symbol,
+    resolve_symbol,
+)
 
 
 def test_exchange_candidates_default_and_fallback():
@@ -27,6 +33,58 @@ def test_resolve_symbol_binance_and_okx():
         {"markets": {"ETH/USDT:USDT": {"base": "ETH", "quote": "USDT", "contract": True}}},
     )()
     assert resolve_symbol(generic_like, "ETH/USDT") == "ETH/USDT:USDT"
+
+
+def test_resolve_derivative_symbol_prefers_contract_over_spot():
+    binance_like = type(
+        "Ex",
+        (),
+        {
+            "markets": {
+                "BTC/USDT": {"base": "BTC", "quote": "USDT", "spot": True},
+                "BTC/USDT:USDT": {
+                    "base": "BTC", "quote": "USDT", "swap": True, "contract": True,
+                },
+            }
+        },
+    )()
+    assert resolve_derivative_symbol(binance_like, "BTC/USDT") == "BTC/USDT:USDT"
+
+
+def test_derivative_provider_fetches_contract_symbol(monkeypatch):
+    from app.adapters.derivatives import CcxtDerivativeProvider
+    import pipeline.exchanges as exchanges
+
+    seen = []
+
+    class FakeExchange:
+        markets = {
+            "BTC/USDT": {"base": "BTC", "quote": "USDT", "spot": True},
+            "BTC/USDT:USDT": {
+                "base": "BTC", "quote": "USDT", "swap": True, "contract": True,
+            },
+        }
+
+        def load_markets(self):
+            pass
+
+        def fetch_funding_rate(self, symbol):
+            seen.append(("funding", symbol))
+            if ":" not in symbol:
+                raise RuntimeError("supports linear and inverse contracts only")
+            return {"fundingRate": 0.0001}
+
+        def fetch_open_interest(self, symbol):
+            seen.append(("oi", symbol))
+            return {"openInterest": 123.0}
+
+    monkeypatch.setattr(exchanges, "make_exchange", lambda name, timeout=None: FakeExchange())
+    snap = CcxtDerivativeProvider().fetch("BTC/USDT")
+    assert snap.available is True
+    assert snap.funding_rate_pct == pytest.approx(0.01)
+    assert snap.open_interest == 123.0
+    assert ("funding", "BTC/USDT:USDT") in seen
+    assert ("oi", "BTC/USDT:USDT") in seen
 
 
 def test_realtime_tickers_per_symbol_fallback_without_retry(monkeypatch):

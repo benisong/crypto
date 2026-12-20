@@ -16,7 +16,7 @@ class CcxtDerivativeProvider:
                 {
                     "candidates": staticmethod(legacy_exchanges.exchange_candidates),
                     "make_exchange": staticmethod(legacy_exchanges.make_exchange),
-                    "resolve_symbol": staticmethod(legacy_exchanges.resolve_symbol),
+                    "resolve_symbol": staticmethod(legacy_exchanges.resolve_derivative_symbol),
                 },
             )()
         self.gateway = gateway

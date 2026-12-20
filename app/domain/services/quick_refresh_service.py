@@ -4,6 +4,8 @@ import json
 import time
 from typing import Any, Dict, List, Optional
 
+from app.domain.services.derivatives_service import apply_derivatives_to_signal
+
 
 class RefreshError(RuntimeError):
     pass
@@ -26,6 +28,7 @@ class QuickRefreshService:
         latest_file=None,
         swing_factory=None,
         short_factory=None,
+        derivative_service=None,
     ):
         self.db = db
         self.coordinator = coordinator
@@ -37,6 +40,7 @@ class QuickRefreshService:
         self.latest_file = latest_file
         self.swing_factory = swing_factory
         self.short_factory = short_factory
+        self.derivative_service = derivative_service
 
     def _deps(self):
         if self.config_provider is None:
@@ -155,6 +159,23 @@ class QuickRefreshService:
                         sig["data_source"] = fetched[s].get("exchange") or "unknown"
                         last_close = float(bars[-1][4]) if bars else None
                         sig["realtime"] = build_realtime_block(rt, sig, last_close)
+                        if self.derivative_service is not None:
+                            try:
+                                derivatives = self.derivative_service.collect(
+                                    s, fetched[s].get("exchange")
+                                )
+                            except Exception:
+                                derivatives = {
+                                    "symbol": s,
+                                    "available": False,
+                                    "errors": ["derivative service failed"],
+                                }
+                            cfg = (
+                                self.derivative_service._config()
+                                if hasattr(self.derivative_service, "_config")
+                                else None
+                            )
+                            sig = apply_derivatives_to_signal(sig, derivatives, cfg)
                         sig["quick_refresh"] = True
                     else:
                         sig.setdefault("strategy_mode", mode)

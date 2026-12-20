@@ -42,6 +42,23 @@ def resolve_symbol(exchange, symbol: str) -> str:
     return symbol
 
 
+def resolve_derivative_symbol(exchange, symbol: str) -> str:
+    """解析为永续/合约 symbol，优先于同名现货（衍生品接口只接受合约）。"""
+    markets = getattr(exchange, "markets", None) or {}
+    base, _, quote = symbol.partition("/")
+    swap = f"{symbol}:USDT"
+    if swap in markets:
+        return swap
+    for market in markets.values():
+        if (
+            market.get("base") == base
+            and market.get("quote") == quote
+            and (market.get("swap") or market.get("contract"))
+        ):
+            return market["symbol"]
+    return symbol
+
+
 def make_exchange(name: str, timeout: Optional[int] = None):
     """按名称创建 ccxt 交易所实例（统一代理与合约配置）。"""
     exchange_config = {

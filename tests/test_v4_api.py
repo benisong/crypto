@@ -59,6 +59,24 @@ def _rt_at(price):
     return _f
 
 
+class FakeDerivativeService:
+    def collect(self, symbol, exchange_name=None):
+        return {
+            "symbol": symbol,
+            "available": True,
+            "funding_rate": 0.0001,
+            "funding_rate_pct": 0.01,
+            "open_interest": 12345.0,
+            "open_interest_change_pct": 1.5,
+            "crowding_label": "neutral",
+            "errors": [],
+            "beta": True,
+        }
+
+    def _config(self):
+        return {"enable_derivatives": True, "derivatives_veto_enabled": False}
+
+
 def test_v4_auth_admin_status_and_news(v4_app):
     with TestClient(v4_app, base_url="https://testserver") as client:
         _auth(client)
@@ -105,6 +123,7 @@ def test_v4_quick_compute_save_trade_and_backtest(v4_app):
         "success": True, "exchange": "fake", "bars": [last_bar],
     })
     container.quick_refresh_service.realtime_fetcher = _rt_at(last_bar[4])
+    container.quick_refresh_service.derivative_service = FakeDerivativeService()
 
     with TestClient(v4_app, base_url="https://testserver") as client:
         _auth(client)
@@ -115,7 +134,10 @@ def test_v4_quick_compute_save_trade_and_backtest(v4_app):
         data = resp.json()
         assert data["refresh_status"] == "ok"
         doc = data["signal_doc"]
-        assert doc["strategies"]["1h"]["signals"]["BTC/USDT"]["strategy_mode"] == "1h"
+        sig_1h = doc["strategies"]["1h"]["signals"]["BTC/USDT"]
+        assert sig_1h["strategy_mode"] == "1h"
+        assert sig_1h["derivatives"]["available"] is True
+        assert sig_1h["derivatives"]["funding_rate_pct"] == 0.01
         assert doc["ai_stale"] is True
         assert doc["strategies"]["1h"]["ai_stale"] is True
         plan = data["plan"]
