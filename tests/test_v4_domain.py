@@ -138,6 +138,21 @@ def test_derivative_divergence_warnings_and_disable():
     assert missing["divergence_warnings"] == []
 
 
+def test_apply_derivatives_appends_divergence_warnings_without_veto():
+    from app.domain.services.derivatives_service import apply_derivatives_to_signal
+
+    sig = {"direction": {"direction": "bullish"}}
+    data = {
+        "available": True,
+        "crowding_label": "neutral",
+        "divergence_warnings": ["杠杆推动上涨：现货量能未同步放大，谨慎追多"],
+    }
+    out = apply_derivatives_to_signal(sig, data, {"derivatives_veto_enabled": True})
+    assert out["derivatives"] is data
+    assert "杠杆推动上涨：现货量能未同步放大，谨慎追多" in out["warnings"]
+    assert "derivatives_veto" not in out
+
+
 def _insert_plan(db, created_at, symbol="BTC/USDT", direction="bullish", entry_type="market",
                  entry=100.0, sl=97.0, tp1=106.0, strategy_mode="4h", with_trade=True):
     plan = {

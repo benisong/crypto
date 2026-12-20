@@ -107,4 +107,7 @@ def apply_derivatives_to_signal(
         if cfg.get("derivatives_veto_enabled"):
             signal["derivatives_veto"] = "long_crowded"
             signal["veto_reason"] = "衍生品多头拥挤，禁止做多"
+    for warning in derivatives.get("divergence_warnings") or []:
+        if warning not in warnings:
+            warnings.append(warning)
     return signal

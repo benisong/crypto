@@ -69,6 +69,10 @@ class FakeDerivativeService:
             "open_interest": 12345.0,
             "open_interest_change_pct": 1.5,
             "crowding_label": "neutral",
+            "basis_pct": 0.12,
+            "volume_ratio": 2.5,
+            "open_interest_change_24h_pct": 6.0,
+            "divergence_warnings": ["杠杆推动上涨：现货量能未同步放大，谨慎追多"],
             "errors": [],
             "beta": True,
         }
@@ -138,6 +142,8 @@ def test_v4_quick_compute_save_trade_and_backtest(v4_app):
         assert sig_1h["strategy_mode"] == "1h"
         assert sig_1h["derivatives"]["available"] is True
         assert sig_1h["derivatives"]["funding_rate_pct"] == 0.01
+        assert sig_1h["derivatives"]["basis_pct"] == 0.12
+        assert "杠杆推动上涨：现货量能未同步放大，谨慎追多" in sig_1h["warnings"]
         assert doc["ai_stale"] is True
         assert doc["strategies"]["1h"]["ai_stale"] is True
         plan = data["plan"]

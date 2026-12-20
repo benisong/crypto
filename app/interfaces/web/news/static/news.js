@@ -39,7 +39,8 @@ function renderSignals(){
       +'</div>';
     if(rt.price!=null){html+='<div class="msg">实时价 '+fmtPrice(rt.price)+' · 来源 '+esc(rt.exchange||"—")+' · 30m '+esc(rt.kline_range||"")+(s.data_source?' · K线 '+esc(s.data_source):"")+'</div>';}
     if(dv&&dv.available){html+='<div class="msg">测试版衍生品：资金费率 '+fmtN(dv.funding_rate_pct,4)+'% · OI '+fmtN(dv.open_interest,0)+' · OI变化 '+fmtN(dv.open_interest_change_pct,2)+'%'+(dv.crowding_label&&dv.crowding_label!=="neutral"?' · <b>'+esc(dv.crowding_label==="short_crowded"?"空头拥挤":"多头拥挤")+'</b>':"")+'</div>';}
-    else if(dv&&dv.disabled===undefined){html+='<div class="msg">衍生品数据不可用（测试版）</div>';}
+    if(dv&&dv.available&&(dv.basis_pct!=null||dv.volume_ratio!=null||dv.open_interest_change_24h_pct!=null)){html+='<div class="msg">辅助：基差 '+fmtN(dv.basis_pct,3)+'% · 永续/现货量比 '+fmtN(dv.volume_ratio,2)+' · 24h OI 变化 '+fmtN(dv.open_interest_change_24h_pct,2)+'%</div>';}
+    if(!(dv&&dv.available)&&dv&&dv.disabled===undefined){html+='<div class="msg">衍生品数据不可用（测试版）</div>';}
     if(reasons.length)html+='<div class="warn">'+reasons.map(esc).join("；")+'</div>';
     if(s.derivatives_veto)html+='<div class="warn">⛔ '+esc(s.veto_reason||"衍生品否决")+'</div>';
     var st=aiSt[sym],a=ai[sym];
