@@ -4,6 +4,19 @@ from typing import Optional
 from app.domain.models import DerivativeSnapshot
 
 
+def _open_interest_value(data) -> Optional[float]:
+    if not isinstance(data, dict):
+        return None
+    for key in ("openInterest", "openInterestAmount", "openInterestValue"):
+        value = data.get(key)
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
 class CcxtDerivativeProvider:
     """Fetch public derivatives metrics with candidate exchange fallback (single attempt each)."""
 
@@ -60,17 +73,64 @@ class CcxtDerivativeProvider:
 
             try:
                 oi = exchange.fetch_open_interest(resolved)
-                oi_data = oi or {}
-                oi_value = oi_data.get("openInterest")
-                if oi_value is None:
-                    oi_value = oi_data.get("openInterestAmount")
-                if oi_value is None:
-                    oi_value = oi_data.get("openInterestValue")
+                oi_value = _open_interest_value(oi)
                 if oi_value is not None:
-                    snap.open_interest = float(oi_value)
+                    snap.open_interest = oi_value
                     got = True
             except Exception as exc:
                 snap.errors.append(f"oi: {str(exc)[:100]}")
+
+            try:
+                spot_ticker = exchange.fetch_ticker(symbol) or {}
+                spot_price = spot_ticker.get("last")
+                if spot_price is not None:
+                    snap.spot_price = float(spot_price)
+                    pct = spot_ticker.get("percentage")
+                    if pct is not None:
+                        snap.spot_change_24h_pct = float(pct)
+                    vol = spot_ticker.get("quoteVolume")
+                    if vol is not None:
+                        snap.spot_quote_volume_24h = float(vol)
+            except Exception as exc:
+                snap.errors.append(f"spot_ticker: {str(exc)[:100]}")
+
+            try:
+                perp_ticker = exchange.fetch_ticker(resolved) or {}
+                perp_price = perp_ticker.get("last")
+                if perp_price is not None:
+                    snap.perp_price = float(perp_price)
+                    pct = perp_ticker.get("percentage")
+                    if pct is not None:
+                        snap.perp_change_24h_pct = float(pct)
+                    vol = perp_ticker.get("quoteVolume")
+                    if vol is not None:
+                        snap.perp_quote_volume_24h = float(vol)
+            except Exception as exc:
+                snap.errors.append(f"perp_ticker: {str(exc)[:100]}")
+
+            if snap.spot_price and snap.perp_price:
+                snap.basis_pct = round(
+                    (snap.perp_price - snap.spot_price) / snap.spot_price * 100, 4
+                )
+            if (
+                snap.spot_quote_volume_24h
+                and snap.spot_quote_volume_24h > 0
+                and snap.perp_quote_volume_24h is not None
+            ):
+                snap.volume_ratio = round(
+                    snap.perp_quote_volume_24h / snap.spot_quote_volume_24h, 4
+                )
+
+            try:
+                history = exchange.fetch_open_interest_history(resolved, "1h", 25)
+                values = [_open_interest_value(p) for p in (history or [])]
+                values = [v for v in values if v is not None]
+                if len(values) >= 2 and values[0] > 0:
+                    snap.open_interest_change_24h_pct = round(
+                        (values[-1] - values[0]) / values[0] * 100, 4
+                    )
+            except Exception as exc:
+                snap.errors.append(f"oi_history: {str(exc)[:100]}")
 
             # Optional long/short ratio: only if ccxt exposes it
             fetch_lsr = getattr(exchange, "fetch_long_short_ratio", None)

@@ -14,6 +14,16 @@ class DerivativeSnapshot:
     open_interest_change_pct: Optional[float] = None
     long_short_ratio: Optional[float] = None
     long_short_ratio_change_pct: Optional[float] = None
+    spot_price: Optional[float] = None
+    perp_price: Optional[float] = None
+    basis_pct: Optional[float] = None
+    spot_change_24h_pct: Optional[float] = None
+    perp_change_24h_pct: Optional[float] = None
+    spot_quote_volume_24h: Optional[float] = None
+    perp_quote_volume_24h: Optional[float] = None
+    volume_ratio: Optional[float] = None
+    open_interest_change_24h_pct: Optional[float] = None
+    divergence_warnings: List[str] = field(default_factory=list)
     available: bool = False
     errors: List[str] = field(default_factory=list)
 

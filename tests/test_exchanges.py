@@ -78,6 +78,19 @@ def test_derivative_provider_fetches_contract_symbol(monkeypatch):
             seen.append(("oi", symbol))
             return {"openInterestAmount": 123.0, "openInterestValue": 456789.0}
 
+        def fetch_ticker(self, symbol):
+            seen.append(("ticker", symbol))
+            if ":" in symbol:
+                return {"last": 101.0, "percentage": 4.5, "quoteVolume": 3000.0}
+            return {"last": 100.0, "percentage": 4.0, "quoteVolume": 1000.0}
+
+        def fetch_open_interest_history(self, symbol, timeframe="1h", limit=25):
+            seen.append(("oi_history", symbol))
+            return [
+                {"openInterestAmount": 100.0},
+                {"openInterestAmount": 112.0},
+            ]
+
     monkeypatch.setattr(exchanges, "make_exchange", lambda name, timeout=None: FakeExchange())
     snap = CcxtDerivativeProvider().fetch("BTC/USDT")
     assert snap.available is True
@@ -85,6 +98,16 @@ def test_derivative_provider_fetches_contract_symbol(monkeypatch):
     assert snap.open_interest == 123.0
     assert ("funding", "BTC/USDT:USDT") in seen
     assert ("oi", "BTC/USDT:USDT") in seen
+    assert snap.spot_price == 100.0
+    assert snap.perp_price == 101.0
+    assert snap.basis_pct == pytest.approx(1.0)
+    assert snap.spot_change_24h_pct == 4.0
+    assert snap.perp_change_24h_pct == 4.5
+    assert snap.volume_ratio == pytest.approx(3.0)
+    assert snap.open_interest_change_24h_pct == pytest.approx(12.0)
+    assert ("ticker", "BTC/USDT") in seen
+    assert ("ticker", "BTC/USDT:USDT") in seen
+    assert ("oi_history", "BTC/USDT:USDT") in seen
 
 
 def test_realtime_tickers_per_symbol_fallback_without_retry(monkeypatch):
