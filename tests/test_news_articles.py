@@ -6,7 +6,7 @@ from pipeline.news_articles import MAX_PER_RUN, NewsArticleService
 
 
 class _StubService(NewsArticleService):
-    async def _fetch_one(self, client, sem, item):
+    async def _fetch_one(self, client, item):
         category, it, h = item
         if "fail" in it["link"]:
             return {"status": "failed", "error": "mock fail", "final_url": None, "text": ""}

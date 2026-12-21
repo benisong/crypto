@@ -2,6 +2,7 @@
 盘面 + 四维全景金融情报采集
 """
 import asyncio
+import random
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Any
 from urllib.parse import quote
@@ -165,7 +166,7 @@ async def fetch_rss_feed(url: str, tag: str, timeout: int = 10) -> List[Dict[str
 
 async def collect_intelligence() -> Dict[str, List[Dict[str, str]]]:
     """
-    并发采集四维全景金融情报
+    顺序采集四维全景金融情报（每次随机打乱源顺序，不并发，降低被反爬/限流风险）
     """
     all_feeds = []
 
@@ -179,9 +180,11 @@ async def collect_intelligence() -> Dict[str, List[Dict[str, str]]]:
     for feed in custom_feeds:
         all_feeds.append(("custom", feed.get("url", ""), feed.get("tag", "[CUSTOM]")))
 
-    # 并发获取所有 RSS
-    tasks = [fetch_rss_feed(url, tag) for _, url, tag in all_feeds]
-    results = await asyncio.gather(*tasks)
+    # 随机顺序、逐个抓取（不并发）
+    random.shuffle(all_feeds)
+    results = []
+    for _, url, tag in all_feeds:
+        results.append(await fetch_rss_feed(url, tag))
 
     # 分类整理
     intelligence = {

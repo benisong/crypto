@@ -7,6 +7,7 @@
 import asyncio
 import hashlib
 import logging
+import random
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -15,7 +16,6 @@ import httpx
 logger = logging.getLogger(__name__)
 
 MAX_PER_RUN = 40
-CONCURRENCY = 5
 TIMEOUT = 12.0
 MIN_CONTENT_CHARS = 100
 UA = (
@@ -77,15 +77,19 @@ class NewsArticleService:
                 seen.add(h)
                 candidates.append((category, it, h))
         existing = self._existing_hashes()
-        todo = [c for c in candidates if c[2] not in existing][:MAX_PER_RUN]
+        new_items = [c for c in candidates if c[2] not in existing]
+        # 每次随机顺序，最多抓 MAX_PER_RUN 条；顺序执行（不并发）
+        random.shuffle(new_items)
+        todo = new_items[:MAX_PER_RUN]
         if not todo:
             return {"candidates": len(candidates), "fetched": 0, "ok": 0, "failed": 0}
 
-        sem = asyncio.Semaphore(CONCURRENCY)
+        results = []
         async with httpx.AsyncClient(
             follow_redirects=True, timeout=TIMEOUT, headers={"User-Agent": UA}
         ) as client:
-            results = await asyncio.gather(*[self._fetch_one(client, sem, c) for c in todo])
+            for c in todo:
+                results.append(await self._fetch_one(client, c))
 
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         ok = failed = 0
@@ -118,49 +122,46 @@ class NewsArticleService:
         logger.info(f"[新闻全文] 新增 {len(todo)} 条：成功 {ok}，失败 {failed}")
         return {"candidates": len(candidates), "fetched": len(todo), "ok": ok, "failed": failed}
 
-    async def _fetch_one(
-        self, client: httpx.AsyncClient, sem: asyncio.Semaphore, item
-    ) -> Dict[str, Any]:
+    async def _fetch_one(self, client: httpx.AsyncClient, item) -> Dict[str, Any]:
         category, it, h = item
         link = it.get("link") or ""
-        async with sem:
-            try:
-                target = link
-                if "news.google.com" in link:
-                    target = await asyncio.to_thread(_decode_google_news, link)
-                    if not target:
-                        return {
-                            "status": "failed",
-                            "error": "Google News 链接解码失败",
-                            "final_url": None,
-                            "text": "",
-                        }
-                resp = await client.get(target)
-                if resp.status_code >= 400:
+        try:
+            target = link
+            if "news.google.com" in link:
+                target = await asyncio.to_thread(_decode_google_news, link)
+                if not target:
                     return {
                         "status": "failed",
-                        "error": f"HTTP {resp.status_code}",
-                        "final_url": str(resp.url),
+                        "error": "Google News 链接解码失败",
+                        "final_url": None,
                         "text": "",
                     }
-                import trafilatura
-                # 传 bytes 让 trafilatura 自行检测编码（GBK 等站点不乱码）
-                text = trafilatura.extract(
-                    resp.content, include_comments=False, include_tables=False
-                ) or ""
-                text = text.strip()
-                if len(text) < MIN_CONTENT_CHARS:
-                    return {
-                        "status": "failed",
-                        "error": "未提取到正文",
-                        "final_url": str(resp.url),
-                        "text": "",
-                    }
-                return {"status": "ok", "error": None, "final_url": str(resp.url), "text": text}
-            except Exception as exc:
+            resp = await client.get(target)
+            if resp.status_code >= 400:
                 return {
                     "status": "failed",
-                    "error": str(exc)[:200],
-                    "final_url": None,
+                    "error": f"HTTP {resp.status_code}",
+                    "final_url": str(resp.url),
                     "text": "",
                 }
+            import trafilatura
+            # 传 bytes 让 trafilatura 自行检测编码（GBK 等站点不乱码）
+            text = trafilatura.extract(
+                resp.content, include_comments=False, include_tables=False
+            ) or ""
+            text = text.strip()
+            if len(text) < MIN_CONTENT_CHARS:
+                return {
+                    "status": "failed",
+                    "error": "未提取到正文",
+                    "final_url": str(resp.url),
+                    "text": "",
+                }
+            return {"status": "ok", "error": None, "final_url": str(resp.url), "text": text}
+        except Exception as exc:
+            return {
+                "status": "failed",
+                "error": str(exc)[:200],
+                "final_url": None,
+                "text": "",
+            }
