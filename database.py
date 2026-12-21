@@ -12,7 +12,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def _json_default(o):
@@ -151,7 +151,13 @@ CREATE TABLE IF NOT EXISTS trades (
     updated_at TEXT NOT NULL,
     state_json TEXT NOT NULL,
     deviation_json TEXT,
-    note TEXT
+    note TEXT,
+    sim_status TEXT,
+    sim_checked_at TEXT,
+    sim_r REAL,
+    sim_exit_price REAL,
+    auto_closed INTEGER NOT NULL DEFAULT 0,
+    auto_closed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
 
@@ -165,6 +171,23 @@ CREATE TABLE IF NOT EXISTS trade_events (
     created_at TEXT NOT NULL,
     UNIQUE(trade_id, seq)
 );
+
+-- 新闻全文本地缓存（保留 30 天）
+CREATE TABLE IF NOT EXISTS news_articles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    url_hash TEXT NOT NULL UNIQUE,
+    link TEXT NOT NULL,
+    final_url TEXT,
+    title TEXT,
+    source_tag TEXT,
+    category TEXT,
+    published TEXT,
+    content_text TEXT,
+    fetched_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_news_articles_fetched ON news_articles(fetched_at);
 
 -- 衍生品快照（资金费率/OI/多空比，测试版）
 CREATE TABLE IF NOT EXISTS derivative_snapshots (
@@ -231,9 +254,24 @@ def _migrate_v5(conn: sqlite3.Connection):
         )
 
 
+def _migrate_v6(conn: sqlite3.Connection):
+    trade_cols = [
+        ("sim_status", "TEXT"),
+        ("sim_checked_at", "TEXT"),
+        ("sim_r", "REAL"),
+        ("sim_exit_price", "REAL"),
+        ("auto_closed", "INTEGER NOT NULL DEFAULT 0"),
+        ("auto_closed_at", "TEXT"),
+    ]
+    for name, ddl in trade_cols:
+        if not _column_exists(conn, "trades", name):
+            conn.execute(f"ALTER TABLE trades ADD COLUMN {name} {ddl}")
+
+
 MIGRATIONS = [
     (4, _migrate_v4),
     (5, _migrate_v5),
+    (6, _migrate_v6),
 ]
 
 
@@ -449,11 +487,12 @@ class DatabaseManager:
         return [dict(row) for row in cursor.fetchall()]
 
     def cleanup_expired_data(self) -> Dict[str, int]:
-        """清理过期数据（30m: 90天，1d: 1095天，AI缓存与回测缓存: 过期）"""
+        """清理过期数据（30m: 90天，1d: 1095天，新闻全文: 30天，AI缓存与回测缓存: 过期）"""
         now = datetime.now(timezone.utc)
         cutoff_30d = int((now - timedelta(days=90)).timestamp() * 1000)
         cutoff_1095d = int((now - timedelta(days=1095)).timestamp() * 1000)
         now_iso = now.isoformat()
+        cutoff_articles_iso = (now - timedelta(days=30)).isoformat()
 
         with self.transaction() as conn:
             cursor = conn.cursor()
@@ -469,6 +508,9 @@ class DatabaseManager:
 
             cursor.execute("DELETE FROM backtest_cache WHERE expires_at < ?", (now_iso,))
 
+            cursor.execute("DELETE FROM news_articles WHERE fetched_at < ?", (cutoff_articles_iso,))
+            deleted_articles = cursor.rowcount
+
         # VACUUM 必须在事务之外执行：SQLite 禁止在事务内 VACUUM
         # (原代码把 VACUUM 放在 transaction 块内 -> "cannot VACUUM from within a transaction")
         # 且 VACUUM 属可选维护操作，失败不应中断流水线。
@@ -481,6 +523,7 @@ class DatabaseManager:
             "klines_30m_deleted": deleted_30m,
             "klines_1d_deleted": deleted_1d,
             "ai_cache_expired": deleted_cache,
+            "news_articles_deleted": deleted_articles,
         }
 
     def get_max_signal_version(self) -> int:
@@ -624,6 +667,41 @@ class DatabaseManager:
         q += " ORDER BY id DESC LIMIT ?"
         args.append(int(limit))
         return [self._trade_row(r) for r in self.conn.execute(q, args).fetchall()]
+
+    def list_open_trades(self) -> List[Dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM trades WHERE status = 'open' ORDER BY id"
+        ).fetchall()
+        return [self._trade_row(r) for r in rows]
+
+    def update_trade_sim(
+        self,
+        trade_id: int,
+        sim_status: str,
+        checked_at: str,
+        sim_r: Optional[float] = None,
+        sim_exit_price: Optional[float] = None,
+        auto_closed: bool = False,
+        auto_closed_at: Optional[str] = None,
+    ) -> None:
+        """保存自动试算结果（不改变用户手动交易字段，自动平仓的 status 由事件流更新）。"""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE trades SET sim_status = ?, sim_checked_at = ?, sim_r = ?,
+                    sim_exit_price = ?, auto_closed = ?, auto_closed_at = ?
+                WHERE id = ?
+                """,
+                (
+                    sim_status,
+                    checked_at,
+                    sim_r,
+                    sim_exit_price,
+                    1 if auto_closed else 0,
+                    auto_closed_at,
+                    trade_id,
+                ),
+            )
 
     @staticmethod
     def _trade_row(row) -> Dict[str, Any]:

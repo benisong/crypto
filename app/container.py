@@ -17,8 +17,10 @@ from app.domain.services.morning_report_service import MorningReportService
 from app.domain.services.position_planning_service import PositionPlanningService
 from app.domain.services.quick_refresh_service import QuickRefreshService
 from app.domain.services.signal_pipeline_service import SignalPipelineService
+from app.domain.services.trade_monitor_service import TradeMonitorService
 from app.domain.services.trade_service import TradeService
 from app.scheduler.scheduler import SchedulerService
+from pipeline.news_articles import NewsArticleService
 
 
 class AppContainer:
@@ -70,8 +72,15 @@ class AppContainer:
             derivative_service=self.derivative_service,
         )
         self.trade_service = TradeService(self.db)
+        self.trade_monitor = TradeMonitorService(self.db, self.clock)
+        self.news_article_service = NewsArticleService(self.db)
         self.maintenance_service = MaintenanceService(self.db, config_provider=get_config_value)
         self.morning_service = MorningReportService(self.db, self.clock, LATEST_SIGNAL_FILE)
         self.scheduler = SchedulerService(
-            self.coordinator, self.pipeline_service, self.maintenance_service, self.morning_service
+            self.coordinator,
+            self.pipeline_service,
+            self.maintenance_service,
+            self.morning_service,
+            trade_monitor=self.trade_monitor,
+            news_fetcher=self.news_article_service,
         )

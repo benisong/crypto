@@ -2,6 +2,7 @@
 from typing import Any, Dict, List, Optional
 
 from app.domain.rules import merge_derivatives_config
+from app.domain.services.derivative_insights import build_derivative_insights
 
 
 def compute_divergence_warnings(snapshot, cfg: Dict[str, Any]) -> List[str]:
@@ -81,6 +82,11 @@ class DerivativeService:
                 elif funding_pct < 0:
                     label = "short_crowded"
         data["crowding_label"] = label if snapshot.available else None
+        data["insights"] = (
+            build_derivative_insights(data, cfg)
+            if snapshot.available
+            else {"items": [], "summary": {"tone": "neutral", "text": ""}}
+        )
         data["beta"] = True
         return data
 

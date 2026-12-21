@@ -12,11 +12,13 @@ RETRY_DELAY_SECONDS = 600
 
 
 class SchedulerService:
-    def __init__(self, coordinator, pipeline_service, maintenance_service, morning_service):
+    def __init__(self, coordinator, pipeline_service, maintenance_service, morning_service, trade_monitor=None, news_fetcher=None):
         self.coordinator = coordinator
         self.pipeline_service = pipeline_service
         self.maintenance_service = maintenance_service
         self.morning_service = morning_service
+        self.trade_monitor = trade_monitor
+        self.news_fetcher = news_fetcher
         self._scheduler = None
 
     def start(self):
@@ -70,9 +72,22 @@ class SchedulerService:
 
         def worker():
             try:
-                asyncio.run(self.pipeline_service.run("scheduled", owner=owner))
+                result = asyncio.run(self.pipeline_service.run("scheduled", owner=owner))
             except Exception as exc:
                 logger.error(f"[小时任务] 失败: {exc}")
+                return
+            # 每小时 1H 自动流水线结束后，自动试算已下单记录（触及止盈/止损则自动平仓）
+            if self.trade_monitor is not None:
+                try:
+                    self.trade_monitor.check_open_trades()
+                except Exception as exc:
+                    logger.error(f"[交易试算] 失败: {exc}")
+            # 仅每小时自动流水线抓取新闻全文；手动刷新不抓
+            if self.news_fetcher is not None:
+                try:
+                    asyncio.run(self.news_fetcher.fetch_for_result(result or {}))
+                except Exception as exc:
+                    logger.error(f"[新闻全文] 失败: {exc}")
 
         threading.Thread(target=worker, name="hourly-pipeline", daemon=True).start()
 

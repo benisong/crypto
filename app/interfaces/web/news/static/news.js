@@ -1,6 +1,6 @@
 (function(){
 "use strict";
-var STATE={mode:localStorage.getItem("crypto_strategy_mode")||"4h",doc:null,version:0,plan:null,trades:{},calcSeq:0};
+var STATE={mode:localStorage.getItem("crypto_strategy_mode")||"4h",doc:null,version:0,plan:null,trades:{},articles:{},calcSeq:0};
 function $(id){return document.getElementById(id);}
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function fmtPrice(v){if(v==null||isNaN(v))return "—";var n=Number(v);if(n>=1000)return "$"+n.toLocaleString("en-US",{maximumFractionDigits:2});if(n>=1)return "$"+n.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:3});return "$"+n.toPrecision(4);}
@@ -38,8 +38,23 @@ function renderSignals(){
       +'<div class="kv"><div class="k">止盈2</div><div class="v" style="color:#16a34a">'+fmtPrice(rl.take_profit_2)+'</div></div>'
       +'</div>';
     if(rt.price!=null){html+='<div class="msg">实时价 '+fmtPrice(rt.price)+' · 来源 '+esc(rt.exchange||"—")+' · 30m '+esc(rt.kline_range||"")+(s.data_source?' · K线 '+esc(s.data_source):"")+'</div>';}
-    if(dv&&dv.available){html+='<div class="msg">测试版衍生品：资金费率 '+fmtN(dv.funding_rate_pct,4)+'% · OI '+fmtN(dv.open_interest,0)+' · OI变化 '+fmtN(dv.open_interest_change_pct,2)+'%'+(dv.crowding_label&&dv.crowding_label!=="neutral"?' · <b>'+esc(dv.crowding_label==="short_crowded"?"空头拥挤":"多头拥挤")+'</b>':"")+'</div>';}
-    if(dv&&dv.available&&(dv.basis_pct!=null||dv.volume_ratio!=null||dv.open_interest_change_24h_pct!=null)){html+='<div class="msg">辅助：基差 '+fmtN(dv.basis_pct,3)+'% · 永续/现货量比 '+fmtN(dv.volume_ratio,2)+' · 24h OI 变化 '+fmtN(dv.open_interest_change_24h_pct,2)+'%</div>';}
+    if(dv&&dv.available){
+      var ins=dv.insights||{},insItems=ins.items||[],insSum=ins.summary||{};
+      if(insItems.length){
+        html+='<div class="dvbox"><div class="dvhead">衍生品解读 <span class="cnt">仅辅助参考</span></div>'
+          +(insSum.text?'<div class="dvsum '+(insSum.tone||"neutral")+'">'+esc(insSum.text)+'</div>':'');
+        insItems.forEach(function(it){
+          html+='<div class="dvi"><div class="dvl">'+esc(it.label||"")+' <span class="dvv">'+esc(it.value||"")+'</span></div>'
+            +'<div class="dvm">'+esc(it.meaning||"")+'</div>'
+            +'<div class="dvr '+(it.tone||"neutral")+'">'+esc(it.reading||"")+'</div></div>';
+        });
+        html+='</div>';
+      }
+      html+='<div class="msg">原始：资金费率 '+fmtN(dv.funding_rate_pct,4)+'% · OI '+fmtN(dv.open_interest,0)+' · OI短周期 '+fmtN(dv.open_interest_change_pct,2)+'%'
+        +(dv.basis_pct!=null?' · 基差 '+fmtN(dv.basis_pct,3)+'%':'')+(dv.volume_ratio!=null?' · 量比 '+fmtN(dv.volume_ratio,2):'')
+        +(dv.long_short_ratio!=null?' · 多空比 '+fmtN(dv.long_short_ratio,2):'')
+        +(dv.crowding_label&&dv.crowding_label!=="neutral"?' · <b>'+esc(dv.crowding_label==="short_crowded"?"空头拥挤":"多头拥挤")+'</b>':'')+'</div>';
+    }
     if(!(dv&&dv.available)&&dv&&dv.disabled===undefined){html+='<div class="msg">衍生品数据不可用（测试版）</div>';}
     if(reasons.length)html+='<div class="warn">'+reasons.map(esc).join("；")+'</div>';
     if(s.derivatives_veto)html+='<div class="warn">⛔ '+esc(s.veto_reason||"衍生品否决")+'</div>';
@@ -50,12 +65,41 @@ function renderSignals(){
   }).join("");
 }
 
+function fngColor(v){return v<=25?"#dc2626":v<=45?"#f97316":v<=55?"#eab308":v<=75?"#84cc16":"#16a34a";}
 function renderIntel(){
   var d=STATE.doc||{},intel=d.intelligence||{},fg=d.fear_greed||{};
-  var chs=[{k:"fed_macro",l:"美联储·宏观"},{k:"wall_street",l:"华尔街·机构"},{k:"crypto_giants",l:"加密巨头·监管"},{k:"custom",l:"自定义RSS"}];
-  var html='<div class="card"><b>恐慌贪婪指数</b><div class="msg">'+(fg.today?esc(fg.today.value+" · "+fg.today.classification):"暂无数据")+'</div></div>';
-  chs.forEach(function(ch){var items=intel[ch.k]||[];html+='<div class="card"><b>'+ch.l+'</b><div class="msg">'+(items.length?items.slice(0,5).map(function(it){return '<div>'+esc(it.title||"")+'</div>';}).join(""):"暂无快讯")+'</div></div>';});
+  var chs=[{k:"fed_macro",l:"🏦 美联储 · 宏观"},{k:"wall_street",l:"📊 华尔街 · 机构"},{k:"crypto_giants",l:"🪙 加密巨头 · 监管"},{k:"custom",l:"📡 自定义 RSS"}];
+  var html="";
+  if(fg&&fg.today){
+    var v=Number(fg.today.value),col=fngColor(v);
+    var yv=(fg.yesterday&&fg.yesterday.value!=null)?Number(fg.yesterday.value):null;
+    var delta=yv!=null?(v-yv):null;
+    var dstr=delta==null?"":(delta>=0?"▲ +"+delta:"▼ "+delta);
+    var dcol=delta==null?"var(--dim)":(delta>=0?"#16a34a":"#dc2626");
+    html+='<div class="fng"><div class="big"><div class="val" style="color:'+col+'">'+fmtN(v,0)+'</div><div><div class="cls" style="color:'+col+'">'+esc(fg.today.classification||"")+'</div>'
+      +'<div class="yest">较昨日 '+(yv!=null?yv:"—")+' <span style="color:'+dcol+'">'+dstr+'</span></div></div></div>'
+      +'<div class="bar"><div class="marker" style="left:'+Math.max(0,Math.min(100,v))+'%"></div></div>'
+      +'<div class="scale"><span>0 极度恐慌</span><span>25</span><span>50 中性</span><span>75</span><span>100 极度贪婪</span></div></div>';
+  } else {
+    html+='<div class="card"><b>恐慌贪婪指数</b><div class="msg">暂无数据</div></div>';
+  }
+  html+='<div class="newsgrid">';
+  chs.forEach(function(ch){
+    var items=intel[ch.k]||[];
+    var lis=items.length?items.map(function(it){
+      var link=it.link||"";
+      var title=esc(it.title||"(无标题)");
+      var aid=link?STATE.articles[link]:null;
+      var a=aid?'<a class="item" href="#" data-aid="'+aid+'" data-link="'+esc(link)+'" title="点击查看本地全文">'+title+'</a>':(link?'<a class="item" href="'+esc(link)+'" target="_blank" rel="noopener" title="打开原文">'+title+'</a>':'<div class="item">'+title+'</div>');
+      return '<li>'+a+'<div class="meta">'+(it.tag?'<span class="tag">'+esc(it.tag)+'</span>':'')+(it.published?'<span class="time">'+esc(fmtTime(it.published))+'</span>':'')+'</div></li>';
+    }).join(""):'<div class="empty">暂无快讯</div>';
+    html+='<div class="feed"><h4>'+ch.l+' <span class="cnt">'+items.length+' 条</span></h4><ul>'+lis+'</ul></div>';
+  });
+  html+='</div>';
   $("intelCards").innerHTML=html;
+  $("intelCards").querySelectorAll("a[data-aid]").forEach(function(el){
+    el.onclick=function(ev){ev.preventDefault();openArticle(parseInt(el.getAttribute("data-aid")),el.getAttribute("data-link"));};
+  });
 }
 function renderDoc(){
   renderSignals();renderIntel();
@@ -132,13 +176,21 @@ function openTradeForm(b){
   };
 }
 
+function tradeStatusText(tr){
+  if(tr.status==="closed"){
+    if(tr.auto_closed){return tr.sim_status==="tp1"?"已止盈 TP1（自动）":(tr.sim_status==="sl"?"已止损（自动）":"已平仓（自动）");}
+    return "已平仓";
+  }
+  if(tr.sim_status==="uncertain")return "震荡熔断";
+  return "持仓中";
+}
 async function loadTrades(){
   try{
     var res=await fetch("/api/trades?limit=30",{credentials:"include",cache:"no-store"});if(!res.ok)return;
     var j=await res.json();var list=j.trades||[];STATE.trades={};
     if(!list.length){$("tradeList").innerHTML="暂无记录";return;}
     $("tradeList").innerHTML='<table><thead><tr><th>#</th><th>币种</th><th>方向</th><th>状态</th><th>计划</th><th>盈亏</th><th>操作</th></tr></thead><tbody>'+list.map(function(tr){STATE.trades[tr.id]=tr;var closed=tr.status==="closed",st=tr.state||{};
-      return '<tr><td>#'+tr.id+'</td><td>'+esc(tr.symbol)+'</td><td>'+(tr.direction==="long"?"多":"空")+'</td><td>'+(closed?"已平仓":"持仓中")+'</td><td>'+(tr.plan_id?esc(tr.plan_id):"—")+'</td><td>'+(closed?fmtN(st.net_pnl,2):"—")+'</td><td>'+(tr.plan_id?'<button type="button" data-bt="'+tr.plan_id+'" data-sym="'+esc(tr.symbol)+'">回测</button>':"—")+'</td></tr>';
+      return '<tr><td>#'+tr.id+'</td><td>'+esc(tr.symbol)+'</td><td>'+(tr.direction==="long"?"多":"空")+'</td><td>'+esc(tradeStatusText(tr))+'</td><td>'+(tr.plan_id?esc(tr.plan_id):"—")+'</td><td>'+(closed?fmtN(st.net_pnl,2):"—")+'</td><td>'+(tr.plan_id?'<button type="button" data-bt="'+tr.plan_id+'" data-sym="'+esc(tr.symbol)+'">回测</button>':"—")+'</td></tr>';
     }).join("")+'</tbody></table>';
     $("tradeList").querySelectorAll("[data-bt]").forEach(function(b){b.onclick=function(){runBacktest(parseInt(b.getAttribute("data-bt")),b.getAttribute("data-sym"));};});
   }catch(e){}
@@ -181,6 +233,31 @@ function openPlansModal(){
   };
 }
 
+async function loadArticleIndex(){
+  try{
+    var res=await fetch("/api/news/articles",{credentials:"include",cache:"no-store"});
+    if(!res.ok) return;
+    var j=await res.json(); STATE.articles={};
+    (j.articles||[]).forEach(function(a){ if(a.link) STATE.articles[a.link]=a.id; });
+  }catch(e){}
+}
+async function openArticle(aid, fallbackLink){
+  var box=$("articleBox"), ov=$("articleOverlay");
+  box.innerHTML='<h3>加载中…</h3>'; ov.classList.remove("hidden");
+  try{
+    var res=await fetch("/api/news/articles/"+aid,{credentials:"include",cache:"no-store"});
+    var a=await res.json(); if(!res.ok) throw new Error(a.detail||("HTTP "+res.status));
+    var paras=String(a.content_text||"").split(/\n+/).map(function(p){return p.trim();}).filter(Boolean).map(function(p){return '<p>'+esc(p)+'</p>';}).join('');
+    var meta=esc(a.source_tag||"")+(a.published?' · '+esc(String(a.published).replace("T"," ").slice(0,16)):"");
+    box.innerHTML='<h3>'+esc(a.title||"")+'</h3><div class="sub">'+meta+'</div><div class="artbody">'+(paras||'<p>（正文为空）</p>')+'</div>'
+      +'<div class="actions"><button type="button" id="artOpen">打开原文</button><button type="button" class="pri" id="artClose">关闭</button></div>';
+    $("artOpen").onclick=function(){ var u=a.final_url||a.link||fallbackLink; if(u) window.open(u,"_blank","noopener"); };
+    $("artClose").onclick=function(){ ov.classList.add("hidden"); };
+  }catch(e){
+    box.innerHTML='<h3>全文加载失败</h3><div class="msg err">'+esc(e.message||e)+'</div><div class="actions"><button type="button" class="pri" id="artClose2">关闭</button></div>';
+    $("artClose2").onclick=function(){ ov.classList.add("hidden"); };
+  }
+}
 async function loadDoc(){
   try{
     var res=await fetch("/api/signals",{credentials:"include",cache:"no-store"});
@@ -189,6 +266,7 @@ async function loadDoc(){
     if(!res.ok){$("conn").className="pill err";$("conn").textContent="HTTP "+res.status;return;}
     STATE.doc=await res.json();STATE.version=STATE.doc.version||0;
     $("conn").className="pill ok";$("conn").textContent="● 已连接";$("genPill").classList.remove("hidden");$("genPill").textContent="生成 "+fmtTime(STATE.doc.generated_at);
+    await loadArticleIndex();
     renderDoc();await loadTrades();
   }catch(e){$("conn").className="pill err";$("conn").textContent="连接失败";}
 }
