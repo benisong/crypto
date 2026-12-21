@@ -21,7 +21,10 @@ async def news_page_v4(request: Request, session_id: Optional[str] = Cookie(None
         if request.url.query:
             next_path += "?" + request.url.query
         return RedirectResponse("/manage-panel?next=" + quote(next_path, safe="/"), status_code=303)
-    return HTMLResponse((NEWS_DIR / "news.html").read_text(encoding="utf-8"))
+    return HTMLResponse(
+        (NEWS_DIR / "news.html").read_text(encoding="utf-8"),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/news/history")

@@ -184,16 +184,37 @@ function tradeStatusText(tr){
   if(tr.sim_status==="uncertain")return "震荡熔断";
   return "持仓中";
 }
-async function loadTrades(){
+function renderTradeList(list){
+  STATE.trades={};
+  if(!list.length){$("tradeList").innerHTML="暂无记录";return;}
+  $("tradeList").innerHTML='<table><thead><tr><th>#</th><th>币种</th><th>方向</th><th>状态</th><th>计划</th><th>盈亏</th><th>操作</th></tr></thead><tbody>'+list.map(function(tr){STATE.trades[tr.id]=tr;var closed=tr.status==="closed",st=tr.state||{};
+    return '<tr><td>#'+tr.id+'</td><td>'+esc(tr.symbol)+'</td><td>'+(tr.direction==="long"?"多":"空")+'</td><td>'+esc(tradeStatusText(tr))+'</td><td>'+(tr.plan_id?esc(tr.plan_id):"—")+'</td><td>'+(closed?fmtN(st.net_pnl,2):"—")+'</td><td>'+(tr.plan_id?'<button type="button" data-bt="'+tr.plan_id+'" data-sym="'+esc(tr.symbol)+'">回测</button>':"—")+'</td></tr>';
+  }).join("")+'</tbody></table>';
+  $("tradeList").querySelectorAll("[data-bt]").forEach(function(b){b.onclick=function(){runBacktest(parseInt(b.getAttribute("data-bt")),b.getAttribute("data-sym"));};});
+}
+async function loadTrades(limit,status){
+  limit=parseInt(limit)||10; status=status||"";
   try{
-    var res=await fetch("/api/trades?limit=30",{credentials:"include",cache:"no-store"});if(!res.ok)return;
-    var j=await res.json();var list=j.trades||[];STATE.trades={};
-    if(!list.length){$("tradeList").innerHTML="暂无记录";return;}
-    $("tradeList").innerHTML='<table><thead><tr><th>#</th><th>币种</th><th>方向</th><th>状态</th><th>计划</th><th>盈亏</th><th>操作</th></tr></thead><tbody>'+list.map(function(tr){STATE.trades[tr.id]=tr;var closed=tr.status==="closed",st=tr.state||{};
-      return '<tr><td>#'+tr.id+'</td><td>'+esc(tr.symbol)+'</td><td>'+(tr.direction==="long"?"多":"空")+'</td><td>'+esc(tradeStatusText(tr))+'</td><td>'+(tr.plan_id?esc(tr.plan_id):"—")+'</td><td>'+(closed?fmtN(st.net_pnl,2):"—")+'</td><td>'+(tr.plan_id?'<button type="button" data-bt="'+tr.plan_id+'" data-sym="'+esc(tr.symbol)+'">回测</button>':"—")+'</td></tr>';
-    }).join("")+'</tbody></table>';
-    $("tradeList").querySelectorAll("[data-bt]").forEach(function(b){b.onclick=function(){runBacktest(parseInt(b.getAttribute("data-bt")),b.getAttribute("data-sym"));};});
+    var q="/api/trades?limit="+encodeURIComponent(limit)+(status?"&status="+encodeURIComponent(status):"");
+    var res=await fetch(q,{credentials:"include",cache:"no-store"});if(!res.ok)return;
+    var j=await res.json();
+    renderTradeList(j.trades||[]);
   }catch(e){}
+}
+function openTradesQuery(){
+  var box=$("tradesBox");
+  box.innerHTML='<h3>查询下单记录</h3><div class="sub">默认只显示最近 10 条，需要更多可在这里查询（最多 500 条）</div>'
+    +'<div class="form"><label>状态<select id="tqStatus"><option value="">全部</option><option value="open">持仓中</option><option value="closed">已平仓</option></select></label>'
+    +'<label>显示条数<input id="tqLimit" type="number" min="1" max="500" value="50"></label></div>'
+    +'<div class="actions"><button type="button" id="tqCancel">取消</button><button type="button" class="pri" id="tqGo">查询</button></div>';
+  $("tradesOverlay").classList.remove("hidden");
+  $("tqCancel").onclick=function(){ $("tradesOverlay").classList.add("hidden"); };
+  $("tqGo").onclick=function(){
+    var lim=parseInt($("tqLimit").value)||10; if(lim<1)lim=1; if(lim>500)lim=500;
+    var st=$("tqStatus").value;
+    $("tradesOverlay").classList.add("hidden");
+    loadTrades(lim, st);
+  };
 }
 
 async function runBacktest(planId,symbol){
@@ -286,6 +307,7 @@ function setup(){
   $("calcGo").onclick=submitCalc;
   $("refreshBtn").onclick=async function(){this.disabled=true;try{await fetch("/api/signals/refresh",{method:"POST",credentials:"include"});}catch(e){}this.disabled=false;};
   $("plansBtn").onclick=openPlansModal;
+  $("tradesQueryBtn").onclick=openTradesQuery;
   loadDoc();setInterval(poll,15000);
 }
 setup();

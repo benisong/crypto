@@ -80,6 +80,13 @@ def _build_v4_app(include_news: bool) -> FastAPI:
     app.state.container = container
     app.state.active_engine = "v4"
 
+    @app.middleware("http")
+    async def _no_cache_news_static(request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/news/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     app.include_router(admin.router)
     app.include_router(signals.router)
     app.include_router(plans.router)

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>数据看板 · Crypto Signal v4.0</title>
-<link rel="stylesheet" href="/news/static/news.css">
+<link rel="stylesheet" href="/news/static/news.css?v=20261221a">
 </head>
 <body>
 <div class="topbar">
@@ -46,7 +46,7 @@
   </section>
 
   <section class="section">
-    <div class="sec-title">📒 下单记录<span class="line"></span></div>
+    <div class="sec-title">📒 下单记录 <button id="tradesQueryBtn" type="button" style="font-size:11px;padding:4px 10px;margin-left:6px">查询</button><span class="line"></span></div>
     <div class="card"><div id="tradeList" class="msg">暂无记录</div></div>
   </section>
 </main>
@@ -55,7 +55,8 @@
 <div id="backtestOverlay" class="overlay hidden"><div class="modal" id="backtestBox"></div></div>
 <div id="plansOverlay" class="overlay hidden"><div class="modal" id="plansBox"></div></div>
 <div id="articleOverlay" class="overlay hidden"><div class="modal" id="articleBox"></div></div>
+<div id="tradesOverlay" class="overlay hidden"><div class="modal" id="tradesBox"></div></div>
 
-<script src="/news/static/news.js"></script>
+<script src="/news/static/news.js?v=20261221a"></script>
 </body>
 </html>
