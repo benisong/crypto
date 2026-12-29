@@ -23,9 +23,10 @@ RSS_FEEDS = {
     # 频道1：美联储与宏观调控
     "fed_macro": [
         {
-            # 华尔街见闻：宏观财经中文头条（已验证可访问）
-            "url": "https://wallstreetcn.com/rss",
-            "tag": "[宏观]"
+            # FT中文网：财经/宏观中文新闻（更新频率较低，放宽到 48 小时）
+            "url": "https://www.ftchinese.com/rss/feed",
+            "tag": "[宏观]",
+            "max_age_hours": 48
         },
         {
             # Google 新闻简体中文：美联储/CPI/利率
@@ -46,22 +47,23 @@ RSS_FEEDS = {
             "tag": "[ETF]"
         },
         {
-            # Google 新闻繁体中文（台湾）：加密机构动态，补充简体覆盖不到的内容
-            "url": f"https://news.google.com/rss/search?q={quote('比特幣 ETF OR 機構 OR 華爾街 加密貨幣')}&{_GN_TW}",
+            # PANews：中文加密行业新闻（已验证 RSS 可用）
+            "url": "https://www.panewslab.com/rss.xml",
             "tag": "[机构]"
         }
     ],
     # 频道3：加密巨头与监管动向
     "crypto_giants": [
         {
-            # Google 新闻简体中文：加密监管/巨头
-            "url": f"https://news.google.com/rss/search?q={quote('MicroStrategy OR Tether OR 币安 OR 加密监管 OR SEC比特币')}&{_GN_CN}",
-            "tag": "[监管]"
+            # Cointelegraph 中文：加密行业与监管新闻（原 cn 域名 301 到此；更新较慢，放宽到 24 小时）
+            "url": "https://cointelegraph-cn.com/rss",
+            "tag": "[快讯]",
+            "max_age_hours": 24
         },
         {
-            # Google 新闻繁体中文：加密巨头动向
-            "url": f"https://news.google.com/rss/search?q={quote('比特幣 OR 以太坊 OR 加密貨幣 監管 OR MicroStrategy')}&{_GN_TW}",
-            "tag": "[快讯]"
+            # ChainCatcher：中文加密行业新闻（已验证 RSS 可用）
+            "url": "https://www.chaincatcher.com/rss.xml",
+            "tag": "[监管]"
         }
     ]
 }
@@ -122,17 +124,17 @@ async def fetch_realtime_tickers(symbols: List[str]) -> Dict[str, Dict[str, Any]
     return await asyncio.to_thread(_fetch_sync)
 
 
-async def fetch_rss_feed(url: str, tag: str, timeout: int = 10) -> List[Dict[str, str]]:
+async def fetch_rss_feed(url: str, tag: str, timeout: int = 10, max_age_hours: float = 4) -> List[Dict[str, str]]:
     """获取单个 RSS 源"""
     try:
-        async with make_async_client(timeout=timeout) as client:
+        async with make_async_client(timeout=timeout, follow_redirects=True) as client:
             response = await client.get(url)
             response.raise_for_status()
 
             feed = feedparser.parse(response.text)
 
-            # 过滤最近 4 小时的快讯
-            cutoff_time = datetime.utcnow() - timedelta(hours=4)
+            # 过滤 max_age_hours 内的快讯（低频源可单独放宽）
+            cutoff_time = datetime.utcnow() - timedelta(hours=max_age_hours)
             items = []
 
             for entry in feed.entries[:20]:  # 只取最新 20 条
@@ -173,18 +175,18 @@ async def collect_intelligence() -> Dict[str, List[Dict[str, str]]]:
     # 展开所有 RSS 源
     for category, feeds in RSS_FEEDS.items():
         for feed in feeds:
-            all_feeds.append((category, feed["url"], feed["tag"]))
+            all_feeds.append((category, str(feed["url"]), str(feed["tag"]), float(feed.get("max_age_hours", 4))))
 
     # 添加自定义 RSS
     custom_feeds = get_config_value("custom_rss_feeds", [])
     for feed in custom_feeds:
-        all_feeds.append(("custom", feed.get("url", ""), feed.get("tag", "[CUSTOM]")))
+        all_feeds.append(("custom", str(feed.get("url", "")), str(feed.get("tag", "[CUSTOM]")), float(feed.get("max_age_hours", 4))))
 
     # 随机顺序、逐个抓取（不并发）
     random.shuffle(all_feeds)
     results = []
-    for _, url, tag in all_feeds:
-        results.append(await fetch_rss_feed(url, tag))
+    for _, url, tag, age_h in all_feeds:
+        results.append(await fetch_rss_feed(url, tag, max_age_hours=age_h))
 
     # 分类整理
     intelligence = {
@@ -194,7 +196,7 @@ async def collect_intelligence() -> Dict[str, List[Dict[str, str]]]:
         "custom": []
     }
 
-    for (category, _, _), items in zip(all_feeds, results):
+    for (category, _, _, _), items in zip(all_feeds, results):
         intelligence[category].extend(items)
 
     # 去重（基于标题）
