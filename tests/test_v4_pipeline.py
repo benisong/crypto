@@ -3,7 +3,7 @@ import json
 from datetime import datetime, timezone
 
 import storage
-from app.adapters.clock import SystemClock
+from app.adapters.clock import FixedClock, SystemClock
 from app.domain.services.coordinator import PipelineCoordinator
 from app.domain.services.signal_pipeline_service import SignalPipelineService
 from database import DatabaseManager
@@ -71,16 +71,16 @@ def test_dual_strategy_pipeline_enqueues_4h_then_1h_and_saves_snapshot(monkeypat
     coordinator = PipelineCoordinator()
     ai_queue = FakeAIQueue()
     service = SignalPipelineService(
-        db, coordinator, ai_queue, FakeDerivativeService(), SystemClock(),
+        db, coordinator, ai_queue, FakeDerivativeService(), FixedClock("2026-01-01T04:00:00Z"),
         collector=FakeCollector(symbols),
         realtime_fetcher=fake_realtime,
         intelligence_fetcher=fake_intel,
         fear_greed_fetcher=fake_fg,
         config_provider=lambda key, default=None: storage.get_config_value(key, default),
     )
-    ok, why, owner = coordinator.try_start("test")
+    ok, why, owner = coordinator.try_start("scheduled")
     assert ok, why
-    result = asyncio.run(service.run("test", owner=owner))
+    result = asyncio.run(service.run("scheduled", owner=owner))
     assert coordinator.is_running() is False
     assert set(result["strategies"]) == {"4h", "1h"}
     for mode in ("4h", "1h"):
@@ -99,3 +99,55 @@ def test_dual_strategy_pipeline_enqueues_4h_then_1h_and_saves_snapshot(monkeypat
     ).fetchone()
     snap = json.loads(row["result_json"])
     assert "strategies" in snap and "1h" in snap["strategies"]
+
+
+def test_should_enqueue_ai_only_every_4h_scheduled():
+    for reason, iso, expected in (
+        ("scheduled", "2026-01-01T00:00:00Z", True),
+        ("scheduled", "2026-01-01T04:00:00Z", True),
+        ("scheduled", "2026-01-01T05:00:00Z", False),
+        ("scheduled", "2026-01-01T13:00:00Z", False),
+        ("manual", "2026-01-01T08:00:00Z", False),
+    ):
+        svc = SignalPipelineService(None, None, None, None, FixedClock(iso))
+        assert svc._should_enqueue_ai(reason) is expected, (reason, iso)
+
+
+def test_off_hours_pipeline_skips_ai_enqueue():
+    symbols = ["BTC/USDT"]
+    storage.set_config_value("symbols", symbols)
+    db = DatabaseManager(DB_PATH)
+    _seed_30m_bars(db, "BTC/USDT", 20000.0, 0.0004)
+
+    async def fake_realtime(syms):
+        out = {}
+        for s in syms:
+            row = db.conn.execute(
+                "SELECT close FROM klines_30m WHERE symbol=? ORDER BY open_time DESC LIMIT 1", (s,)
+            ).fetchone()
+            out[s] = {"success": True, "price": float(row["close"]), "exchange": "fake", "ts": "2026-01-01T00:00:00Z"}
+        return out
+
+    async def fake_intel():
+        return {"fed_macro": [], "wall_street": [], "crypto_giants": [], "custom": []}
+
+    async def fake_fg():
+        return {"today": {"value": 55, "classification": "Greed"}, "yesterday": None}
+
+    coordinator = PipelineCoordinator()
+    ai_queue = FakeAIQueue()
+    service = SignalPipelineService(
+        db, coordinator, ai_queue, FakeDerivativeService(), FixedClock("2026-01-01T05:00:00Z"),
+        collector=FakeCollector(symbols),
+        realtime_fetcher=fake_realtime,
+        intelligence_fetcher=fake_intel,
+        fear_greed_fetcher=fake_fg,
+        config_provider=lambda key, default=None: storage.get_config_value(key, default),
+    )
+    ok, why, owner = coordinator.try_start("scheduled")
+    assert ok, why
+    result = asyncio.run(service.run("scheduled", owner=owner))
+    # 仅用空任务列表作废旧版本任务，不入队新 AI 任务
+    assert all(jobs == [] for _, jobs in ai_queue.enqueued)
+    assert result["strategies"]["4h"]["ai_status"] == {}
+    assert result["strategies"]["1h"]["ai_status"] == {}

@@ -1,6 +1,6 @@
 (function(){
 "use strict";
-var STATE={mode:localStorage.getItem("crypto_strategy_mode")||"4h",doc:null,version:0,plan:null,trades:{},articles:{},calcSeq:0};
+var STATE={mode:localStorage.getItem("crypto_strategy_mode")||"4h",doc:null,version:0,plan:null,trades:{},articles:{},calcSeq:0,aiManual:{},planAi:null};
 function $(id){return document.getElementById(id);}
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function fmtPrice(v){if(v==null||isNaN(v))return "—";var n=Number(v);if(n>=1000)return "$"+n.toLocaleString("en-US",{maximumFractionDigits:2});if(n>=1)return "$"+n.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:3});return "$"+n.toPrecision(4);}
@@ -58,11 +58,39 @@ function renderSignals(){
     if(!(dv&&dv.available)&&dv&&dv.disabled===undefined){html+='<div class="msg">衍生品数据不可用（测试版）</div>';}
     if(reasons.length)html+='<div class="warn">'+reasons.map(esc).join("；")+'</div>';
     if(s.derivatives_veto)html+='<div class="warn">⛔ '+esc(s.veto_reason||"衍生品否决")+'</div>';
-    var st=aiSt[sym],a=ai[sym];
-    if(st)html+='<div class="msg">'+esc(aiStatusText(st))+'</div>';
-    if(a&&!a.error){html+='<div class="ai"><b>AI 点评</b><br>'+esc((a.coins&&a.coins[sym])||a.macro_and_fed||"")+'</div>';}
+    var st=aiSt[sym],a=ai[sym],mkey=STATE.mode+":"+sym,man=STATE.aiManual[mkey];
+    if(man&&man.expires&&man.expires<=Date.now()){delete STATE.aiManual[mkey];man=null;}
+    if(man&&man.loading){html+='<div class="ai"><b>AI 分析</b><br>⏳ AI 分析中，请稍候…</div>';}
+    else if(man&&man.error){html+='<div class="ai"><b>AI 分析</b><br><span class="err">⚠ '+esc(man.error)+'</span></div>';}
+    else if(man&&man.text){html+='<div class="ai"><b>AI 点评</b><br>'+esc(man.text)+'</div>';}
+    else{
+      if(st)html+='<div class="msg">'+esc(aiStatusText(st))+'</div>';
+      if(a&&!a.error){html+='<div class="ai"><b>AI 点评</b><br>'+esc((a.coins&&a.coins[sym])||a.macro_and_fed||"")+'</div>';}
+    }
+    html+='<div class="actions" style="justify-content:flex-start"><button type="button" class="aiBtn" data-aisym="'+esc(sym)+'">🤖 AI 分析</button></div>';
     return html+'</div>';
   }).join("");
+  $("signalCards").querySelectorAll("[data-aisym]").forEach(function(btn){
+    btn.onclick=function(){runSymbolAi(btn.getAttribute("data-aisym"));};
+  });
+}
+
+async function runSymbolAi(sym){
+  var mkey=STATE.mode+":"+sym;
+  STATE.aiManual[mkey]={loading:true,ts:Date.now()};
+  renderSignals();
+  try{
+    var res=await fetch("/api/ai/analyze/symbol",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify({symbol:sym,mode:STATE.mode})});
+    if(res.status===401){location.href="/manage-panel?next=/news";return;}
+    var j=await res.json().catch(function(){return {};});
+    if(!res.ok)throw new Error(j.detail||("HTTP "+res.status));
+    STATE.aiManual[mkey]={text:j.text||"(AI 未返回内容)",ts:Date.now(),expires:Date.now()+600000};
+  }catch(e){
+    STATE.aiManual[mkey]={error:String(e.message||e),ts:Date.now(),expires:Date.now()+600000};
+  }
+  renderSignals();
+  var entry=STATE.aiManual[mkey];
+  setTimeout(function(){ if(STATE.aiManual[mkey]===entry){delete STATE.aiManual[mkey];renderSignals();} },600000);
 }
 
 function fngColor(v){return v<=25?"#dc2626":v<=45?"#f97316":v<=55?"#eab308":v<=75?"#84cc16":"#16a34a";}
@@ -123,15 +151,58 @@ function renderPlan(plan){
       +'<div class="kv"><div class="k">盈亏比 / 最大亏损</div><div class="v">'+fmtN(b.rr,2)+' / '+fmtN(b.max_loss,2)+'</div></div>'
       +'</div>'
       +(b.notes||[]).map(function(n){return '<div class="msg">'+esc(n)+'</div>';}).join("")
-      +'<div class="actions" style="justify-content:flex-start"><button class="pri" type="button" id="saveTradeBtn">📝 按此计划下单（编辑保存）</button></div></div>';
+      +'<div class="actions" style="justify-content:flex-start"><button class="pri" type="button" id="saveTradeBtn">📝 按此计划下单（编辑保存）</button><button type="button" id="planAiBtn">🤖 AI 分析本建议</button></div></div><div id="planAiOut"></div>';
     $("saveTradeBtn").onclick=function(){openTradeForm(b);};
+    $("planAiBtn").onclick=runPlanAi;
+    renderPlanAiOut();
   }else{
     out.innerHTML='<div class="card plan no" style="margin-top:12px"><b>⛔ 今天不做</b><div class="msg">'+esc((plan.warnings||[]).join("；")||"当前没有适合下单的信号")+'</div></div>';
   }
 }
+var VERDICT_META={support:{l:"✅ 支持执行",c:"bull"},caution:{l:"⚠️ 谨慎执行",c:"neut"},oppose:{l:"⛔ 不建议执行",c:"bear"}};
+function renderPlanAiOut(){
+  var out=$("planAiOut"); if(!out)return;
+  var pa=STATE.planAi;
+  if(!pa){out.innerHTML="";return;}
+  if(pa.expires&&pa.expires<=Date.now()){STATE.planAi=null;out.innerHTML="";return;}
+  if(pa.loading){out.innerHTML='<div class="ai planai"><b>AI 复核</b><br>⏳ AI 正在复核本建议，请稍候…</div>';return;}
+  if(pa.error){out.innerHTML='<div class="ai planai"><b>AI 复核</b><br><span class="err">⚠ '+esc(pa.error)+'</span></div>';return;}
+  var r=pa.review||{},vm=VERDICT_META[r.verdict]||{l:r.verdict||"—",c:"neut"};
+  var html='<div class="ai planai"><b>AI 复核：</b><span class="badge '+vm.c+'">'+vm.l+'</span>';
+  html+='<div class="aitext">'+esc(r.text||"")+'</div>';
+  var checks=r.checks||[];
+  if(checks.length){html+='<div class="aichecks">'+checks.map(function(c){return '<span class="chip" title="'+esc(c.detail||"")+'">'+esc(c.key)+' '+(c.status==="pass"?"✅":(c.status==="fail"?"❌":"⚠️"))+'</span>';}).join("")+'</div>';}
+  if(r.risks&&r.risks.length){html+='<div class="msg"><b>风险：</b>'+r.risks.map(esc).join("；")+'</div>';}
+  if(r.execution_condition)html+='<div class="msg"><b>执行条件：</b>'+esc(r.execution_condition)+'</div>';
+  if(r.invalidation)html+='<div class="msg"><b>失效条件：</b>'+esc(r.invalidation)+'</div>';
+  html+='</div>';
+  out.innerHTML=html;
+}
+async function runPlanAi(){
+  var plan=STATE.plan,b=plan&&plan.best; if(!b)return;
+  STATE.planAi={loading:true}; renderPlanAiOut();
+  try{
+    var sym=b.symbol,sb=(STATE.doc&&STATE.doc.strategies&&STATE.doc.strategies[STATE.mode])||{},sigs=sb.signals||{};
+    var payload={mode:STATE.mode,plan:plan,signal:sigs[sym]||null};
+    if(sym!=="BTC/USDT")payload.btc_signal=sigs["BTC/USDT"]||null;
+    var res=await fetch("/api/plans/ai-review",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    if(res.status===401){location.href="/manage-panel?next=/news";return;}
+    var j=await res.json().catch(function(){return {};});
+    if(!res.ok)throw new Error(j.detail||("HTTP "+res.status));
+    var rv=j.review||{};
+    if(rv.error)throw new Error(rv.error);
+    STATE.planAi={review:rv,ts:Date.now(),expires:Date.now()+600000};
+  }catch(e){
+    STATE.planAi={error:String(e.message||e),ts:Date.now(),expires:Date.now()+600000};
+  }
+  renderPlanAiOut();
+  var entry=STATE.planAi;
+  setTimeout(function(){ if(STATE.planAi===entry){STATE.planAi=null;renderPlanAiOut();} },600000);
+}
 async function submitCalc(){
   var bal=parseFloat($("calcBal").value),lev=parseFloat($("calcLev").value),pct=parseFloat($("calcPct").value)||0;
   if(!(bal>0)||!(lev>0)){ $("calcMsg").className="msg err";$("calcMsg").textContent="请先填入有效的账户余额和杠杆倍数。";return;}
+  STATE.aiManual={};STATE.planAi=null;
   var btn=$("calcGo");btn.disabled=true;var seq=++STATE.calcSeq;
   $("calcMsg").className="msg";$("calcMsg").textContent="⏳ 正在拉取最新数据并计算…";
   try{

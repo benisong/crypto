@@ -70,6 +70,15 @@ class SignalPipelineService:
             from pipeline.collectors import fetch_fear_greed_index
             self.fear_greed_fetcher = fetch_fear_greed_index
 
+    def _should_enqueue_ai(self, reason: str) -> bool:
+        """自动 AI 仅每 4 小时一次：UTC 0/4/8/12/16/20 的定时流水线；手动刷新不自动分析。"""
+        if reason != "scheduled":
+            return False
+        now = datetime.now(timezone.utc)
+        if hasattr(self.clock, "now_utc"):
+            now = self.clock.now_utc()
+        return now.astimezone(timezone.utc).hour % 4 == 0
+
     def _extract_sentiment(self, result: Dict[str, Any]) -> str:
         from pipeline.runner import _extract_sentiment
         return _extract_sentiment(result)
@@ -179,9 +188,10 @@ class SignalPipelineService:
 
             self.coordinator.set_step("6/7 正在写入信号快照")
             version = get_next_version()
+            enqueue_ai = self._should_enqueue_ai(reason)
             ai_status = {
-                "4h": {s: ("pending" if "error" not in sig else "skipped") for s, sig in signals_4h.items()},
-                "1h": {s: ("pending" if "error" not in sig else "skipped") for s, sig in signals_1h.items()},
+                "4h": ({s: ("pending" if "error" not in sig else "skipped") for s, sig in signals_4h.items()} if enqueue_ai else {}),
+                "1h": ({s: ("pending" if "error" not in sig else "skipped") for s, sig in signals_1h.items()} if enqueue_ai else {}),
             }
             result = {
                 "version": version,
@@ -219,13 +229,19 @@ class SignalPipelineService:
             })
 
             self.coordinator.set_step("7/7 正在排队 AI 分析")
-            jobs = []
-            for mode, signals in (("4h", signals_4h), ("1h", signals_1h)):
-                for s, sig in signals.items():
-                    if "error" not in sig:
-                        jobs.append((mode, s))
-            if self.ai_queue is not None:
-                self.ai_queue.enqueue(version, jobs)
+            if enqueue_ai:
+                jobs = []
+                for mode, signals in (("4h", signals_4h), ("1h", signals_1h)):
+                    for s, sig in signals.items():
+                        if "error" not in sig:
+                            jobs.append((mode, s))
+                if self.ai_queue is not None:
+                    self.ai_queue.enqueue(version, jobs)
+            else:
+                # 作废旧版本未完成的 AI 任务，避免新版本出来后仍在消耗 AI 调用
+                if self.ai_queue is not None:
+                    self.ai_queue.enqueue(version, [])
+                logger.info("[AI 队列] 本轮非自动分析时点（每 4 小时一次），跳过排队")
             self.coordinator.set_step("完成")
             return result
         except Exception as exc:

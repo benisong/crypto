@@ -66,3 +66,10 @@ trtd{font-family:var(--mono);font-size:12px}table{width:100%;border-collapse:col
 /* 新闻全文弹窗 */
 .artbody{font-size:13.5px;line-height:1.8;color:#2b3648;max-height:60vh;overflow:auto;margin-top:8px;white-space:normal}
 .artbody p{margin:0 0 10px}
+
+/* AI 按需分析按钮与复核结果 */
+.aiBtn{font-size:11.5px;padding:5px 10px}
+.ai.planai{margin-top:10px;font-size:12.5px}
+.ai.planai .aitext{margin-top:6px;white-space:pre-wrap;line-height:1.65;color:#2b3648}
+.ai .err{color:#b91c1c}
+.aichecks{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}

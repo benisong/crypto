@@ -61,7 +61,7 @@ def _clone_legacy_routes(app: FastAPI):
 
 def _build_v4_app(include_news: bool) -> FastAPI:
     from app.container import AppContainer
-    from app.interfaces.http.routers import admin, health, news, plans, signals, trades
+    from app.interfaces.http.routers import admin, ai, health, news, plans, signals, trades
 
     storage.init_storage()
     container = AppContainer()
@@ -91,6 +91,7 @@ def _build_v4_app(include_news: bool) -> FastAPI:
     app.include_router(signals.router)
     app.include_router(plans.router)
     app.include_router(trades.router)
+    app.include_router(ai.router)
     app.include_router(health.router)
     if include_news:
         app.include_router(news.router)
