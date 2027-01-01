@@ -2,22 +2,29 @@
 盘面 + 四维全景金融情报采集
 """
 import asyncio
+import json
+import os
 import random
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 from urllib.parse import quote
 
 import feedparser
 
 from netutil import make_async_client
 from pipeline.exchanges import exchange_candidates, make_exchange, resolve_symbol
-from storage import get_config_value
+from storage import DATA_DIR, get_config_value
 
 
 # RSS 源配置（已验证可访问的中文源）
 # Google News 需使用 ceid=CN:zh-Hans（简体）或 ceid=TW:zh-Hant（繁体），两者均返回中文标题
 _GN_CN = "hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
 _GN_TW = "hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
+
+# Google News RSS 错峰：A 批在偶数小时 :01 由流水线刷新，B 批在偶数小时 :31 由定时任务刷新，
+# 两批相隔 30 分钟，每个源实际每 2 小时请求一次。自定义 Google 源默认归 B 批（可用 slot 覆盖）。
+GOOGLE_NEWS_MARKER = "news.google.com"
+GOOGLE_RSS_CACHE_FILE = DATA_DIR / "google_rss_cache.json"
 
 RSS_FEEDS = {
     # 频道1：美联储与宏观调控
@@ -31,12 +38,14 @@ RSS_FEEDS = {
         {
             # Google 新闻简体中文：美联储/CPI/利率
             "url": f"https://news.google.com/rss/search?q={quote('美联储 OR FOMC OR 鲍威尔 OR CPI OR 加息 OR 降息')}&{_GN_CN}",
-            "tag": "[美联储]"
+            "tag": "[美联储]",
+            "slot": "A"
         },
         {
             # Google 新闻简体中文：宏观经济
             "url": f"https://news.google.com/rss/search?q={quote('美国经济 OR 通胀 OR 非农就业 OR 美联储政策')}&{_GN_CN}",
-            "tag": "[宏观]"
+            "tag": "[宏观]",
+            "slot": "A"
         }
     ],
     # 频道2：华尔街与机构动态
@@ -44,7 +53,8 @@ RSS_FEEDS = {
         {
             # Google 新闻简体中文：比特币ETF/机构资金
             "url": f"https://news.google.com/rss/search?q={quote('比特币ETF OR 贝莱德 OR 富达 OR 机构买入 OR 华尔街加密')}&{_GN_CN}",
-            "tag": "[ETF]"
+            "tag": "[ETF]",
+            "slot": "B"
         },
         {
             # PANews：中文加密行业新闻（已验证 RSS 可用）
@@ -166,29 +176,135 @@ async def fetch_rss_feed(url: str, tag: str, timeout: int = 10, max_age_hours: f
         return []
 
 
-async def collect_intelligence() -> Dict[str, List[Dict[str, str]]]:
-    """
-    顺序采集四维全景金融情报（每次随机打乱源顺序，不并发，降低被反爬/限流风险）
-    """
-    all_feeds = []
+def _is_google_feed(url: str) -> bool:
+    return GOOGLE_NEWS_MARKER in url
 
-    # 展开所有 RSS 源
+
+def _feed_sources() -> List[Dict[str, Any]]:
+    """展开所有 RSS 源；group 仅 Google 源有（A/B），其余为 None。"""
+    sources: List[Dict[str, Any]] = []
     for category, feeds in RSS_FEEDS.items():
         for feed in feeds:
-            all_feeds.append((category, str(feed["url"]), str(feed["tag"]), float(feed.get("max_age_hours", 4))))
+            url = str(feed["url"])
+            group = feed.get("slot") if _is_google_feed(url) else None
+            sources.append({
+                "category": category,
+                "url": url,
+                "tag": str(feed["tag"]),
+                "max_age_hours": float(feed.get("max_age_hours", 4)),
+                "group": group,
+            })
 
-    # 添加自定义 RSS
     custom_feeds = get_config_value("custom_rss_feeds", [])
     for feed in custom_feeds:
-        all_feeds.append(("custom", str(feed.get("url", "")), str(feed.get("tag", "[CUSTOM]")), float(feed.get("max_age_hours", 4))))
+        url = str(feed.get("url", ""))
+        group = None
+        if _is_google_feed(url):
+            group = str(feed.get("slot") or "B")
+        sources.append({
+            "category": "custom",
+            "url": url,
+            "tag": str(feed.get("tag", "[CUSTOM]")),
+            "max_age_hours": float(feed.get("max_age_hours", 4)),
+            "group": group,
+        })
+    return sources
 
-    # 随机顺序、逐个抓取（不并发）
-    random.shuffle(all_feeds)
-    results = []
-    for _, url, tag, age_h in all_feeds:
-        results.append(await fetch_rss_feed(url, tag, max_age_hours=age_h))
 
-    # 分类整理
+def _load_google_cache() -> Dict[str, Any]:
+    try:
+        with open(GOOGLE_RSS_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("feeds"), dict):
+            return data
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        print(f"Failed to load Google RSS cache: {exc}")
+    return {"feeds": {}}
+
+
+def _save_google_cache(cache: Dict[str, Any]) -> None:
+    try:
+        GOOGLE_RSS_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = GOOGLE_RSS_CACHE_FILE.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+        os.replace(tmp, GOOGLE_RSS_CACHE_FILE)
+    except Exception as exc:
+        print(f"Failed to save Google RSS cache: {exc}")
+
+
+def _filter_items_by_age(items: List[Dict[str, str]], max_age_hours: float, now_utc: datetime) -> List[Dict[str, str]]:
+    cutoff = now_utc.replace(tzinfo=None) - timedelta(hours=max_age_hours)
+    out = []
+    for it in items or []:
+        published = str((it or {}).get("published") or "")
+        if published:
+            try:
+                pub = datetime.fromisoformat(published)
+                if pub.tzinfo is not None:
+                    pub = pub.astimezone(timezone.utc).replace(tzinfo=None)
+                if pub < cutoff:
+                    continue
+            except ValueError:
+                pass
+        out.append(it)
+    return out
+
+
+async def fetch_google_group(group: str, now: Optional[datetime] = None) -> int:
+    """抓取指定批次（A/B）的 Google News RSS 源并写入缓存，返回抓到的条目数。
+
+    请求失败（如 429）时保留该源上次成功的缓存，不做覆盖。
+    """
+    sources = [s for s in _feed_sources() if s["group"] == group]
+    if not sources:
+        return 0
+    random.shuffle(sources)
+    cache = _load_google_cache()
+    now_iso = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    total = 0
+    for s in sources:
+        items = await fetch_rss_feed(s["url"], s["tag"], max_age_hours=s["max_age_hours"])
+        total += len(items)
+        if items:
+            cache["feeds"][s["url"]] = {
+                "category": s["category"],
+                "tag": s["tag"],
+                "max_age_hours": s["max_age_hours"],
+                "fetched_at": now_iso,
+                "items": items,
+            }
+    _save_google_cache(cache)
+    return total
+
+
+async def collect_intelligence(now: Optional[datetime] = None) -> Dict[str, List[Dict[str, str]]]:
+    """
+    顺序采集四维全景金融情报（不并发，顺序随机，降低被反爬/限流风险）。
+
+    Google 源错峰：偶数小时 :01 的这次调用只刷新 A 批（B 批由 :31 任务刷新），
+    所有 Google 源统一从缓存读取并按时间窗过滤；奇数小时不请求 Google。
+    非 Google 源保持每次抓取。
+    """
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+
+    sources = _feed_sources()
+
+    immediate = [s for s in sources if s["group"] is None]
+    random.shuffle(immediate)
+    fetched: Dict[str, List[Dict[str, str]]] = {}
+    for s in immediate:
+        fetched[s["url"]] = await fetch_rss_feed(s["url"], s["tag"], max_age_hours=s["max_age_hours"])
+
+    if now_utc.hour % 2 == 0:
+        await fetch_google_group("A", now=now_utc)
+
+    cache = _load_google_cache() if any(s["group"] for s in sources) else {"feeds": {}}
+
     intelligence = {
         "fed_macro": [],
         "wall_street": [],
@@ -196,8 +312,13 @@ async def collect_intelligence() -> Dict[str, List[Dict[str, str]]]:
         "custom": []
     }
 
-    for (category, _, _, _), items in zip(all_feeds, results):
-        intelligence[category].extend(items)
+    for s in sources:
+        if s["group"] is None:
+            items = fetched.get(s["url"], [])
+        else:
+            entry = cache["feeds"].get(s["url"]) or {}
+            items = _filter_items_by_age(entry.get("items") or [], s["max_age_hours"], now_utc)
+        intelligence.setdefault(s["category"], []).extend(items)
 
     # 去重（基于标题）
     for category in intelligence:

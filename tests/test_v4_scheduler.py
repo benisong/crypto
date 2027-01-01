@@ -1,4 +1,6 @@
+import json
 import time
+from datetime import datetime, timezone
 
 from app.domain.services.coordinator import PipelineCoordinator
 from app.scheduler.scheduler import SchedulerService
@@ -13,15 +15,76 @@ def test_scheduler_job_times():
     scheduler = svc.start()
     try:
         hourly = scheduler.get_job("hourly_pipeline")
+        half_hour = scheduler.get_job("half_hour")
         daily = scheduler.get_job("1d_aggregation")
         morning = scheduler.get_job("morning_report")
-        assert hourly is not None and daily is not None and morning is not None
-        from datetime import timezone
+        assert hourly is not None and half_hour is not None and daily is not None and morning is not None
         assert "minute='1'" in str(hourly.trigger) and hourly.trigger.timezone == timezone.utc
+        assert "minute='31'" in str(half_hour.trigger) and half_hour.trigger.timezone == timezone.utc
         assert "hour='0'" in str(daily.trigger) and "minute='0'" in str(daily.trigger)
         assert "hour='0'" in str(morning.trigger) and "minute='15'" in str(morning.trigger)
     finally:
         svc.shutdown()
+
+
+def test_half_hour_even_refreshes_google_b(monkeypatch):
+    import pipeline.collectors as collectors
+    calls = []
+
+    async def fake_fetch(group, now=None):
+        calls.append(group)
+        return 2
+
+    monkeypatch.setattr(collectors, "fetch_google_group", fake_fetch)
+    svc = SchedulerService(Dummy(), Dummy(), Dummy(), Dummy())
+    svc._run_half_hour(now=datetime(2027, 1, 1, 2, 31, tzinfo=timezone.utc))
+    assert calls == ["B"]
+
+
+def test_half_hour_odd_fetches_news_fulltext(tmp_path):
+    latest = tmp_path / "latest_signal.json"
+    latest.write_text(json.dumps({"intelligence": {"fed_macro": []}}), encoding="utf-8")
+
+    class News:
+        def __init__(self):
+            self.results = []
+
+        async def fetch_for_result(self, result):
+            self.results.append(result)
+
+    news = News()
+    svc = SchedulerService(Dummy(), Dummy(), Dummy(), Dummy(), news_fetcher=news, latest_file=latest)
+    svc._run_half_hour(now=datetime(2027, 1, 1, 3, 31, tzinfo=timezone.utc))
+    assert len(news.results) == 1
+
+
+def test_hourly_pipeline_does_not_fetch_news():
+    class Coord:
+        def try_start(self, reason):
+            return True, "ok", "owner"
+
+        def finish(self, owner):
+            pass
+
+    class Pipe:
+        async def run(self, reason, owner=None):
+            return {"intelligence": {}}
+
+    class News:
+        def __init__(self):
+            self.called = False
+
+        async def fetch_for_result(self, result):
+            self.called = True
+
+    news = News()
+    svc = SchedulerService(Coord(), Pipe(), Dummy(), Dummy(), news_fetcher=news)
+    svc._run_hourly()
+    for _ in range(100):
+        if news.called:
+            break
+        time.sleep(0.02)
+    assert news.called is False
 
 
 def test_scheduler_hourly_and_1d_retry_once(monkeypatch):

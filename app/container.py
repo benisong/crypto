@@ -83,4 +83,5 @@ class AppContainer:
             self.morning_service,
             trade_monitor=self.trade_monitor,
             news_fetcher=self.news_article_service,
+            latest_file=LATEST_SIGNAL_FILE,
         )
